@@ -66,3 +66,4 @@ Software Engineers:
 - Enzo Cayetano (enzoCayetano)
 - Eduardo Quezada (Equezada-4)
 - Adrian Leal (adrianlealcsusb)
+- Gabriel Felix (gabeaf3lix04)

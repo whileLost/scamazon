@@ -1,6 +1,6 @@
 * **Website**
   * **Owner**
-    * AI overview🔴
+    * AI overview🟢
     * Listings
       * Add 🟢
       * Remove 🟢
@@ -20,7 +20,7 @@
       * Set status 🟢
       * Receipts/invoice 🟢
   * **Storefront**
-    * AI Overview 🔴
+    * AI Overview 🟢
     * Listings
       * Add 🟢
       * Remove 🟢
@@ -45,7 +45,7 @@
       * Receipts/invoice 🟢
     * Scanner (camera QR/barcode scan) 🟢
   * **Customer**
-    * AI assistant / chat support 🟡
+    * AI assistant / chat support 🟢
     * Listings
       * Sort 🟢
       * Filters 🟢

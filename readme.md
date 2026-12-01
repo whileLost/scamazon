@@ -45,7 +45,7 @@
       * Receipts/invoice 🟢
     * Scanner (camera QR/barcode scan) 🟢
   * **Customer**
-    * AI assistant / chat support 🔴
+    * AI assistant / chat support 🟡
     * Listings
       * Sort 🟢
       * Filters 🟢

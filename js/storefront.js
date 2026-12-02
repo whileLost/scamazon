@@ -3,14 +3,13 @@ window.addEventListener('unhandledrejection', (event) => {
         });
 
         const state = {
-                listings: [],
-                workers: [],
-                orders: []
-            };
-            
-            const inventoryScanner = window.createInventoryScanner();
-            let onConfirmDelete = null;
-            let pendingWorker = null;
+            listings: [],
+            workers: [],
+            orders: []
+        };
+
+        let onConfirmDelete = null;
+        let pendingWorker = null;
 
         function sanitizeHtml(str) {
             if (!str && str !== 0) return '';
@@ -62,9 +61,8 @@ window.addEventListener('unhandledrejection', (event) => {
         });
 
         function switchTab(tab) {
-                toggleMobileSidebar(false);
-                if (tab !== 'scanner') inventoryScanner.leave();
-                document.querySelectorAll('.tab-pane').forEach(el => {
+            toggleMobileSidebar(false);
+            document.querySelectorAll('.tab-pane').forEach(el => {
                 el.classList.add('hidden');
                 el.setAttribute('hidden', '');
             });
@@ -91,10 +89,9 @@ window.addEventListener('unhandledrejection', (event) => {
                 }
             });
 
-           const titles = {
-                scanner: 'Barcode Scanner',
-                coupons: 'Coupons & Discounts',
+            const titles = {
                 listings: 'Manage Listings',
+                coupons: 'Coupons & Discounts',
                 workers: 'Manage Workers',
                 orders: 'Orders & Fulfillment',
                 sales: 'Sales & Analytics'
@@ -137,7 +134,6 @@ window.addEventListener('unhandledrejection', (event) => {
 
                 currentManager = user;
                 branchStorefront = user.storefront;
-                inventoryScanner.authorize(client, user.role, branchStorefront);
 
                 document.getElementById('user-display').textContent = session.user.email;
                 document.getElementById('storefront-pill').innerHTML = `
@@ -650,12 +646,11 @@ window.addEventListener('unhandledrejection', (event) => {
             if (el) el.addEventListener(event, handler);
         });
 
-       document.getElementById('logout-btn').addEventListener('click', async () => {
-                await inventoryScanner.leave();
-                const { client } = await import('./supaBase.js');
-                await client.auth.signOut();
-                window.location.replace('./');
-            });
+        document.getElementById('logout-btn').addEventListener('click', async () => {
+            const { client } = await import('./supaBase.js');
+            await client.auth.signOut();
+            window.location.replace('./');
+        });
 
         // ==========================================
         // COUPONS MANAGEMENT

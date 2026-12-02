@@ -68,6 +68,7 @@
         }
     </script>
     <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+    <script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
     <style>
         h1, .type-display { font-size: 1.75rem; line-height: 1.25; letter-spacing: -0.025em; text-wrap: balance; }
         h2, .type-section { font-size: 1.375rem; line-height: 1.3; letter-spacing: -0.02em; text-wrap: balance; }
@@ -118,6 +119,9 @@
             <button onclick="switchTab('coupons')" data-tab="coupons" class="nav-item w-full text-left px-3.5 py-2.5 rounded-xl flex items-center justify-between text-slate-300 hover:text-white hover:bg-slate-800/80 transition-all font-semibold">
                 Coupons & Discounts
                 <span id="badge-coupons" class="text-xs bg-slate-800 text-slate-400 px-2 py-0.5 rounded-md font-mono">0</span>
+            </button>
+            <button onclick="switchTab('scanner')" data-tab="scanner" class="nav-item w-full text-left px-3.5 py-2.5 rounded-xl flex items-center justify-between text-slate-300 hover:text-white hover:bg-slate-800/80 transition-all font-semibold">
+                Scanner
             </button>
             <button onclick="switchTab('workers')" data-tab="workers" class="nav-item w-full text-left px-3.5 py-2.5 rounded-xl flex items-center justify-between text-slate-300 hover:text-white hover:bg-slate-800/80 transition-all font-semibold">
                 Workers
@@ -341,8 +345,8 @@
                             <input type="text" id="coupon-storefront-display" readonly disabled class="w-full border border-slate-300 dark:border-slate-700 rounded-xl px-3.5 py-2.5 text-xs sm:text-sm font-semibold text-slate-500 dark:text-slate-400 bg-slate-100 dark:bg-slate-800/50 cursor-not-allowed">
                         </div>
                         <select id="coupon-type" class="border border-slate-300 dark:border-slate-700 rounded-xl px-3.5 py-2.5 text-xs sm:text-sm font-semibold text-slate-800 dark:text-slate-200 bg-white dark:bg-slate-800/80 focus:outline-none focus:ring-2 focus:ring-amber-500 transition-all cursor-pointer">
-                            <option value="percent">Percentage (%)</option>
                             <option value="fixed">Fixed Amount ($)</option>
+                            <option value="percent" selected>Percentage (%)</option>
                         </select>
                         <input id="coupon-value" type="number" min="0.01" step="0.01" placeholder="Discount Value" required class="border border-slate-300 dark:border-slate-700 rounded-xl px-4 py-2.5 text-xs sm:text-sm text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-slate-500 bg-white dark:bg-slate-800/80 focus:outline-none focus:ring-2 focus:ring-amber-500 transition-all">
                         <div class="md:col-span-2 flex justify-start">
@@ -362,7 +366,121 @@
                     </div>
                 </div>
             </section>
-        </main>
+        <!-- SCANNER TAB -->
+<section id="pane-scanner" class="tab-pane hidden space-y-6" hidden>
+    <div class="bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 rounded-2xl shadow-sm p-6 max-w-2xl transition-colors">
+        <div class="mb-5">
+            <h2 class="type-section font-bold text-slate-900 dark:text-white">
+                Barcode Scanner
+            </h2>
+            <p class="text-xs sm:text-sm text-slate-500 dark:text-slate-400 mt-1">
+                Scan a barcode or enter SKU to query your storefront inventory.
+            </p>
+        </div>
+
+        <div class="space-y-3">
+            <input
+                id="scanner-barcode-input"
+                aria-label="Barcode or SKU"
+                autocomplete="off"
+                type="text"
+                placeholder="Barcode / SKU"
+                class="w-full border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800/80 text-slate-900 dark:text-white rounded-xl px-4 py-2.5 text-xs sm:text-sm placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-amber-500 transition-all font-mono">
+
+            <button
+                id="scanner-lookup-btn"
+                class="w-full bg-slate-900 hover:bg-slate-800 active:bg-slate-950 dark:bg-slate-800 dark:hover:bg-slate-700 text-white font-bold rounded-xl px-4 py-2.5 border border-transparent dark:border-slate-700/80 transition-all focus:outline-none focus:ring-2 focus:ring-amber-500">
+                Find Product
+            </button>
+
+            <button
+                id="scanner-start-btn"
+                class="w-full bg-amber-500 hover:bg-amber-400 active:bg-amber-600 text-slate-950 font-bold rounded-xl px-4 py-2.5 disabled:opacity-50 disabled:cursor-not-allowed transition-all shadow-sm focus:outline-none focus:ring-2 focus:ring-amber-500">
+                Scan Barcode
+            </button>
+
+            <button
+                id="scanner-stop-btn"
+                class="hidden w-full bg-slate-200 dark:bg-slate-800 text-slate-800 dark:text-slate-200 font-bold rounded-xl px-4 py-2.5 hover:bg-slate-300 dark:hover:bg-slate-700 disabled:opacity-50 disabled:cursor-not-allowed transition-all focus:outline-none focus:ring-2 focus:ring-amber-500">
+                Stop Scanner
+            </button>
+        </div>
+
+        <!-- Camera preview -->
+        <div
+            id="scanner-reader"
+            class="hidden mt-5 overflow-hidden rounded-2xl border border-slate-200 dark:border-slate-800">
+        </div>
+
+        <p
+            id="scanner-message"
+            role="status"
+            aria-live="polite"
+            class="text-sm mt-4">
+        </p>
+
+        <!-- Scanned product -->
+        <div
+            id="scanner-result"
+            class="hidden mt-6 pt-6 border-t border-slate-200/80 dark:border-slate-800 flex flex-col sm:flex-row gap-5 items-start">
+
+            <!-- Listing Image -->
+            <div
+                id="scanner-image-container"
+                class="w-24 h-24 sm:w-28 sm:h-28 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 flex items-center justify-center overflow-hidden shrink-0">
+
+                <img
+                    id="scanner-product-img"
+                    src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 1 1'%3E%3C/svg%3E"
+                    alt="Product preview"
+                    class="w-full h-full object-cover hidden"
+                    onerror="this.classList.add('hidden'); document.getElementById('scanner-product-img-fallback').classList.remove('hidden');">
+
+                <div
+                    id="scanner-product-img-fallback"
+                    class="text-xs text-slate-400 dark:text-slate-500 font-mono flex flex-col items-center justify-center w-full h-full gap-1 p-2 text-center">
+
+                    <svg class="w-6 h-6 text-slate-300 dark:text-slate-600" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M4 16l4.586-4.586a2 2 0 012.828 0L16 14m-2-2l1.586-1.586a2 2 0 012.828 0L20 14"></path>
+                    </svg>
+
+                    <span>No Image</span>
+                </div>
+            </div>
+
+            <!-- Listing Details -->
+            <div class="flex-1 space-y-2 min-w-0">
+                <h3
+                    id="scanner-product-title"
+                    class="type-title font-bold text-slate-900 dark:text-white leading-snug">
+                </h3>
+
+                <div class="space-y-1 text-sm">
+                    <p class="text-slate-600 dark:text-slate-400">
+                        <strong class="text-slate-800 dark:text-slate-200">SKU:</strong>
+                        <span id="scanner-product-sku" class="font-mono"></span>
+                    </p>
+
+                    <p class="text-slate-600 dark:text-slate-400">
+                        <strong class="text-slate-800 dark:text-slate-200">Price:</strong>
+                        $<span id="scanner-product-price" class="font-semibold text-slate-900 dark:text-white"></span>
+                    </p>
+
+                    <p class="text-slate-600 dark:text-slate-400">
+                        <strong class="text-slate-800 dark:text-slate-200">Stock:</strong>
+                        <span id="scanner-product-stock"></span>
+                    </p>
+
+                    <p class="text-slate-600 dark:text-slate-400">
+                        <strong class="text-slate-800 dark:text-slate-200">Storefront:</strong>
+                        <span id="scanner-product-storefront"></span>
+                    </p>
+                </div>
+            </div>
+        </div>
+    </div>
+</section>
+</main>
     </div>
 
     <!-- Modals -->
@@ -571,7 +689,8 @@
     </div>
 
     <script type="module" src="./js/shared-portal.js"></script>
-    <script src="js/storefront.js?v=2.0.1"></script>
+    <script src="js/shared-scanner.js?v=2.0.2"></script>
+    <script src="js/storefront.js?v=2.0.2"></script>
     <script src="js/branch-switcher.js?v=2.0.1" defer></script>
     
     <script type="module">

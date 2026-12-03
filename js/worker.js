@@ -7,6 +7,7 @@ window.addEventListener('unhandledrejection', (event) => {
             orders: []
         };
 
+        const inventoryScanner = window.createInventoryScanner();
         let onConfirmDelete = null;
 
         function sanitizeHtml(str) {
@@ -60,11 +61,8 @@ window.addEventListener('unhandledrejection', (event) => {
 
         function switchTab(tab) {
             toggleMobileSidebar(false);
-            // Stop the camera if the worker leaves the scanner tab
-            if (tab !== 'scanner') {
-                stopBarcodeScanner();
-            }
-            
+            if (tab !== 'scanner') inventoryScanner.leave();
+
             document.querySelectorAll('.tab-pane').forEach(el => {
                 el.classList.add('hidden');
                 el.setAttribute('hidden', '');
@@ -124,6 +122,13 @@ window.addEventListener('unhandledrejection', (event) => {
                 }
 
                 currentWorker = user;
+
+                inventoryScanner.authorize(
+                    client,
+                    user.role,
+                    user.storefront
+                );
+
                 document.getElementById('user-display').textContent = session.user.email;
                 document.getElementById('worker-pill').innerHTML = `
                     <span class="w-1.5 h-1.5 rounded-full bg-emerald-500"></span> 
@@ -173,7 +178,7 @@ window.addEventListener('unhandledrejection', (event) => {
                         (l.sku && o.items.includes(l.sku)) || 
                         (l.title && o.items.toLowerCase().includes(l.title.toLowerCase()))
                     );
-                    
+
                     if (matchedItem) {
                         branchRev += (parseFloat(matchedItem.price) || 0) * count;
                     }
@@ -281,8 +286,8 @@ window.addEventListener('unhandledrejection', (event) => {
         }
 
         document.getElementById('listing-form').addEventListener('submit', async (e) => {
-            const { client } = await import('./supaBase.js');
             e.preventDefault();
+            const { client } = await import('./supaBase.js');
             const btn = document.getElementById('modal-submit-btn');
             const err = document.getElementById('listingError');
             btn.disabled = true;
@@ -307,7 +312,7 @@ window.addEventListener('unhandledrejection', (event) => {
                 hideModal('listing-modal');
                 document.getElementById('listing-form').reset();
                 document.getElementById('modal-item-id').value = '';
-                
+
                 const { data: refreshed } = await client.from('listings').select('*').eq('storefront', currentWorker.storefront).order('created_at', { ascending: false });
                 state.listings = refreshed || [];
                 renderListings();
@@ -318,317 +323,6 @@ window.addEventListener('unhandledrejection', (event) => {
                 btn.disabled = false;
             }
         });
-
-        /* --- BARCODE SCANNER --- */
-
-        let scannerActiveInstance = null;
-        let scannerRunning = false;
-        let barcodeHandlingScan = false;
-        let scannerSessionId = 0;
-        let scannerTransitionPromise = null;
-
-        function resetScannerUI() {
-            const reader = document.getElementById('scanner-reader');
-            const startButton = document.getElementById('scanner-start-btn');
-            const stopButton = document.getElementById('scanner-stop-btn');
-
-            if (reader) reader.classList.add('hidden');
-            if (stopButton) {
-                stopButton.classList.add('hidden');
-                stopButton.disabled = false;
-                stopButton.classList.remove('opacity-50', 'cursor-not-allowed');
-            }
-            if (startButton) {
-                startButton.classList.remove('hidden');
-                startButton.disabled = false;
-                startButton.classList.remove('opacity-50', 'cursor-not-allowed');
-            }
-        }
-
-        async function cleanupScannerHardware() {
-            if (scannerActiveInstance) {
-                const inst = scannerActiveInstance;
-                scannerActiveInstance = null;
-                try {
-                    const state = typeof inst.getState === 'function' ? inst.getState() : null;
-                    if (state === 2 || state === 3 || inst.isScanning) {
-                        await inst.stop();
-                    }
-                } catch (err) {
-                    console.warn('Gracefully handled scanner stop error:', err);
-                }
-                try {
-                    await inst.clear();
-                } catch (_) {}
-            }
-
-            // Stop all hardware media stream tracks explicitly on all video elements inside #scanner-reader
-            const reader = document.getElementById('scanner-reader');
-            if (reader) {
-                const videos = reader.querySelectorAll('video');
-                videos.forEach(video => {
-                    if (video.srcObject && typeof video.srcObject.getTracks === 'function') {
-                        video.srcObject.getTracks().forEach(track => {
-                            try {
-                                track.stop();
-                            } catch (_) {}
-                        });
-                    }
-                    video.srcObject = null;
-                });
-                reader.innerHTML = '';
-            }
-        }
-
-        // Looks for the scanned SKU inside the listings
-        // already loaded for the logged-in worker's storefront.
-        function findScannedProduct() {
-            const barcode = document
-                .getElementById('scanner-barcode-input')
-                .value
-                .trim();
-
-            const message = document.getElementById('scanner-message');
-            const result = document.getElementById('scanner-result');
-
-            result.classList.add('hidden');
-            message.textContent = '';
-
-            if (!barcode) {
-                message.textContent = 'Enter or scan a barcode first.';
-                message.className = 'text-sm mt-4 text-amber-600';
-                return;
-            }
-
-            const item = state.listings.find(listing =>
-                String(listing.sku || '').trim() === barcode
-            );
-
-            if (!item) {
-                message.textContent = `No product with barcode ${barcode} was found in ${currentWorker.storefront}.`;
-                message.className = 'text-sm mt-4 text-rose-600';
-                return;
-            }
-
-            // Populate Product Image
-            const imgEl = document.getElementById('scanner-product-img');
-            const fallbackEl = document.getElementById('scanner-product-img-fallback');
-
-            if (item.image_url) {
-                imgEl.src = item.image_url;
-                imgEl.alt = item.title || 'Product Image';
-                imgEl.classList.remove('hidden');
-                if (fallbackEl) fallbackEl.classList.add('hidden');
-            } else {
-                imgEl.src = '';
-                imgEl.classList.add('hidden');
-                if (fallbackEl) fallbackEl.classList.remove('hidden');
-            }
-
-            document.getElementById('scanner-product-title').textContent = item.title || 'Unnamed Product';
-            document.getElementById('scanner-product-sku').textContent = item.sku || '-';
-            document.getElementById('scanner-product-price').textContent = (parseFloat(item.price) || 0).toFixed(2);
-            document.getElementById('scanner-product-stock').textContent = item.stock ?? 0;
-            document.getElementById('scanner-product-storefront').textContent = item.storefront || '-';
-
-            result.classList.remove('hidden');
-            message.textContent = 'Product found.';
-            message.className = 'text-sm mt-4 text-emerald-600';
-        }
-
-        async function startBarcodeScanner() {
-            if (scannerRunning) return;
-
-            const startBtn = document.getElementById('scanner-start-btn');
-            const stopBtn = document.getElementById('scanner-stop-btn');
-            const reader = document.getElementById('scanner-reader');
-            const message = document.getElementById('scanner-message');
-
-            // Disable start button immediately and switch button visibility
-            startBtn.disabled = true;
-            startBtn.classList.add('hidden');
-            stopBtn.classList.remove('hidden');
-            stopBtn.disabled = false;
-            reader.classList.remove('hidden');
-
-            message.textContent = 'Starting camera...';
-            message.className = 'text-sm mt-4 text-slate-500';
-
-            const currentSession = ++scannerSessionId;
-
-            // Wait if a previous transition (e.g. stop) is still completing
-            if (scannerTransitionPromise) {
-                try {
-                    await scannerTransitionPromise;
-                } catch (_) {}
-            }
-
-            // If the user cancelled or switched tabs while waiting, abort
-            if (currentSession !== scannerSessionId) {
-                return;
-            }
-
-            let startPromiseResolve;
-            scannerTransitionPromise = new Promise(resolve => { startPromiseResolve = resolve; });
-
-            try {
-                await cleanupScannerHardware();
-
-                if (currentSession !== scannerSessionId) {
-                    return;
-                }
-
-                const scanner = new Html5Qrcode('scanner-reader');
-                scannerActiveInstance = scanner;
-
-                await scanner.start(
-                    { facingMode: 'environment' },
-                    {
-                        fps: 10,
-                        qrbox: { width: 300, height: 150 }
-                    },
-                    async (decodedText) => {
-                        if (barcodeHandlingScan) return;
-                        barcodeHandlingScan = true;
-                        try {
-                            document.getElementById('scanner-barcode-input').value = decodedText;
-                            await stopBarcodeScanner();
-                            findScannedProduct();
-                        } finally {
-                            barcodeHandlingScan = false;
-                        }
-                    },
-                    () => {}
-                );
-
-                // Check if user clicked stop or switched tabs while start() was running
-                if (currentSession !== scannerSessionId) {
-                    await cleanupScannerHardware();
-                    return;
-                }
-
-                scannerRunning = true;
-                message.textContent = 'Camera active — hold a barcode in front of the camera.';
-                message.className = 'text-sm mt-4 text-amber-600 dark:text-amber-400 font-medium';
-
-            } catch (error) {
-                if (currentSession === scannerSessionId) {
-                    console.error('Scanner error:', error);
-                    await cleanupScannerHardware();
-                    scannerRunning = false;
-                    resetScannerUI();
-
-                    message.textContent = 'Could not start camera: ' + (error.message || error);
-                    message.className = 'text-sm mt-4 text-rose-600';
-                }
-            } finally {
-                startPromiseResolve();
-                scannerTransitionPromise = null;
-                if (currentSession !== scannerSessionId) {
-                    resetScannerUI();
-                }
-            }
-        }
-
-        async function stopBarcodeScanner() {
-            const currentSession = ++scannerSessionId;
-
-            const startBtn = document.getElementById('scanner-start-btn');
-            const stopBtn = document.getElementById('scanner-stop-btn');
-            const message = document.getElementById('scanner-message');
-
-            resetScannerUI();
-
-            // Disable buttons during hardware teardown to prevent spam clicks
-            if (startBtn) {
-                startBtn.disabled = true;
-                startBtn.classList.add('opacity-50', 'cursor-not-allowed');
-            }
-            if (stopBtn) {
-                stopBtn.disabled = true;
-                stopBtn.classList.add('opacity-50', 'cursor-not-allowed');
-            }
-
-            if (message && (
-                message.textContent.includes('Camera active') ||
-                message.textContent.includes('Starting camera')
-            )) {
-                message.textContent = '';
-                message.className = 'text-sm mt-4';
-            }
-
-            let stopPromiseResolve;
-            const prevTransition = scannerTransitionPromise;
-            scannerTransitionPromise = new Promise(resolve => { stopPromiseResolve = resolve; });
-
-            try {
-                if (prevTransition) {
-                    try {
-                        await prevTransition;
-                    } catch (_) {}
-                }
-
-                await cleanupScannerHardware();
-            } finally {
-                scannerRunning = false;
-                stopPromiseResolve();
-                scannerTransitionPromise = null;
-
-                if (startBtn) {
-                    startBtn.disabled = false;
-                    startBtn.classList.remove('opacity-50', 'cursor-not-allowed');
-                }
-                if (stopBtn) {
-                    stopBtn.disabled = false;
-                    stopBtn.classList.remove('opacity-50', 'cursor-not-allowed');
-                }
-
-                if (message && (
-                    message.textContent.includes('Camera active') ||
-                    message.textContent.includes('Starting camera')
-                )) {
-                    message.textContent = '';
-                    message.className = 'text-sm mt-4';
-                }
-            }
-        }
-
-        // Manual barcode lookup button.
-        document
-            .getElementById('scanner-lookup-btn')
-            .addEventListener(
-                'click',
-                findScannedProduct
-            );
-
-        // Enter key also performs lookup.
-        document
-            .getElementById('scanner-barcode-input')
-            .addEventListener(
-                'keydown',
-                (event) => {
-
-                    if (event.key === 'Enter') {
-                        findScannedProduct();
-                    }
-
-                }
-            );
-
-        // Camera controls.
-        document
-            .getElementById('scanner-start-btn')
-            .addEventListener(
-                'click',
-                startBarcodeScanner
-            );
-
-        document
-            .getElementById('scanner-stop-btn')
-            .addEventListener(
-                'click',
-                stopBarcodeScanner
-            );
 
         /* --- ORDERS --- */
 
@@ -649,7 +343,7 @@ window.addEventListener('unhandledrejection', (event) => {
             document.getElementById('stat-ord-processing').textContent = state.orders.filter(o => o.status === 'Processing').length;
             document.getElementById('stat-ord-ready').textContent = state.orders.filter(o => ['Ready for Driver', 'Out for Delivery'].includes(o.status)).length;
             document.getElementById('badge-orders').textContent = state.orders.length;
-            
+
             tbody.innerHTML = '';
 
             if (!rows.length) {
@@ -660,9 +354,9 @@ window.addEventListener('unhandledrejection', (event) => {
             rows.forEach(o => {
                 const tr = document.createElement('tr');
                 tr.className = 'border-b border-slate-100 dark:border-slate-800/80 last:border-0 hover:bg-slate-50/80 dark:hover:bg-slate-800/50 transition-colors';
-                
+
                 const formattedDate = o.created_at ? new Date(o.created_at).toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) : '-';
-                
+
                 const currentStatus = o.status === 'Ready for Driver' ? 'Shipped' : (o.status || 'Processing');
 
                 tr.innerHTML = `
@@ -765,7 +459,7 @@ window.addEventListener('unhandledrejection', (event) => {
 
             if (cleanItemsStr) {
                 const itemsArr = cleanItemsStr.split(/,\s*(?=\d+\s*x)/i);
-                
+
                 itemsArr.forEach(rawItem => {
                     const countMatch = rawItem.match(/^(\d+)\s*x\s*(.*)$/i);
                     const qty = countMatch ? parseInt(countMatch[1], 10) : 1;
@@ -833,10 +527,11 @@ window.addEventListener('unhandledrejection', (event) => {
             if (el) el.addEventListener(event, handler);
         });
 
-        document.getElementById('logout-btn').addEventListener('click', async () => {
-            const { client } = await import('./supaBase.js');
-            await client.auth.signOut();
-            window.location.replace('./');
-        });
+       document.getElementById('logout-btn').addEventListener('click', async () => {
+        await inventoryScanner.leave();
+        const { client } = await import('./supaBase.js');
+        await client.auth.signOut();
+        window.location.replace('./');
+    });
 
         init();

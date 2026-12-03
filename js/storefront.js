@@ -3,13 +3,14 @@ window.addEventListener('unhandledrejection', (event) => {
         });
 
         const state = {
-            listings: [],
-            workers: [],
-            orders: []
-        };
+                listings: [],
+                workers: [],
+                orders: []
+            };
 
-        let onConfirmDelete = null;
-        let pendingWorker = null;
+            const inventoryScanner = window.createInventoryScanner();
+            let onConfirmDelete = null;
+            let pendingWorker = null;
 
         function sanitizeHtml(str) {
             if (!str && str !== 0) return '';
@@ -61,8 +62,9 @@ window.addEventListener('unhandledrejection', (event) => {
         });
 
         function switchTab(tab) {
-            toggleMobileSidebar(false);
-            document.querySelectorAll('.tab-pane').forEach(el => {
+                toggleMobileSidebar(false);
+                if (tab !== 'scanner') inventoryScanner.leave();
+                document.querySelectorAll('.tab-pane').forEach(el => {
                 el.classList.add('hidden');
                 el.setAttribute('hidden', '');
             });
@@ -89,9 +91,10 @@ window.addEventListener('unhandledrejection', (event) => {
                 }
             });
 
-            const titles = {
-                listings: 'Manage Listings',
+           const titles = {
+                scanner: 'Barcode Scanner',
                 coupons: 'Coupons & Discounts',
+                listings: 'Manage Listings',
                 workers: 'Manage Workers',
                 orders: 'Orders & Fulfillment',
                 sales: 'Sales & Analytics'
@@ -99,6 +102,13 @@ window.addEventListener('unhandledrejection', (event) => {
             document.getElementById('page-heading').textContent = titles[tab] || 'Storefront Panel';
 
             if (tab === 'coupons') {
+                const message = document.getElementById('coupon-message');
+
+                if (message) {
+                    message.textContent = '';
+                    message.className = 'text-xs font-semibold mt-4';
+                }
+
                 loadCoupons();
             }
         }
@@ -134,6 +144,7 @@ window.addEventListener('unhandledrejection', (event) => {
 
                 currentManager = user;
                 branchStorefront = user.storefront;
+                inventoryScanner.authorize(client, user.role, branchStorefront);
 
                 document.getElementById('user-display').textContent = session.user.email;
                 document.getElementById('storefront-pill').innerHTML = `
@@ -200,7 +211,7 @@ window.addEventListener('unhandledrejection', (event) => {
                         (l.sku && o.items.includes(l.sku)) || 
                         (l.title && o.items.toLowerCase().includes(l.title.toLowerCase()))
                     );
-                    
+
                     if (matchedItem) {
                         branchRev += (parseFloat(matchedItem.price) || 0) * count;
                     }
@@ -308,8 +319,8 @@ window.addEventListener('unhandledrejection', (event) => {
         }
 
         document.getElementById('listing-form').addEventListener('submit', async (e) => {
-            const { client } = await import('./supaBase.js');
             e.preventDefault();
+            const { client } = await import('./supaBase.js');
             const btn = document.getElementById('modal-submit-btn');
             const err = document.getElementById('listingError');
             btn.disabled = true;
@@ -334,7 +345,7 @@ window.addEventListener('unhandledrejection', (event) => {
                 hideModal('listing-modal');
                 document.getElementById('listing-form').reset();
                 document.getElementById('modal-item-id').value = '';
-                
+
                 const { data: refreshed } = await client.from('listings').select('*').eq('storefront', branchStorefront).order('created_at', { ascending: false });
                 state.listings = refreshed || [];
                 renderListings();
@@ -354,11 +365,11 @@ window.addEventListener('unhandledrejection', (event) => {
             document.getElementById('badge-workers').textContent = state.workers.length;
 
             let htmlStr = '';
-            
+
             state.workers.forEach(w => {
                 const name = (w.name || '').toLowerCase();
                 const email = (w.email || '').toLowerCase();
-                
+
                 if (name.includes(search) || email.includes(search)) {
                     htmlStr += `
                         <tr class="hover:bg-slate-50 dark:hover:bg-slate-800/50 transition-colors">
@@ -414,7 +425,7 @@ window.addEventListener('unhandledrejection', (event) => {
             e.preventDefault();
             if (!pendingWorker) return;
             const input = document.getElementById('confirm-email-input').value.trim();
-            
+
             if (input.toLowerCase() !== pendingWorker.payload.email.toLowerCase()) {
                 console.error('Email verification did not match.');
                 return;
@@ -463,7 +474,7 @@ window.addEventListener('unhandledrejection', (event) => {
             document.getElementById('stat-ord-processing').textContent = state.orders.filter(o => o.status === 'Processing').length;
             document.getElementById('stat-ord-ready').textContent = state.orders.filter(o => ['Ready for Driver', 'Shipped', 'Out for Delivery', 'Delivered'].includes(o.status)).length;
             document.getElementById('badge-orders').textContent = state.orders.length;
-            
+
             tbody.innerHTML = '';
 
             if (!rows.length) {
@@ -474,9 +485,9 @@ window.addEventListener('unhandledrejection', (event) => {
             rows.forEach(o => {
                 const tr = document.createElement('tr');
                 tr.className = 'border-b border-slate-100 dark:border-slate-800 last:border-0 hover:bg-slate-50/80 dark:hover:bg-slate-800/50 transition-colors';
-                
+
                 const formattedDate = o.created_at ? new Date(o.created_at).toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) : '-';
-                
+
                 const currentStatus = o.status === 'Ready for Driver' ? 'Shipped' : (o.status || 'Processing');
 
                 tr.innerHTML = `
@@ -577,7 +588,7 @@ window.addEventListener('unhandledrejection', (event) => {
 
             if (cleanItemsStr) {
                 const itemsArr = cleanItemsStr.split(/,\s*(?=\d+\s*x)/i);
-                
+
                 itemsArr.forEach(rawItem => {
                     const countMatch = rawItem.match(/^(\d+)\s*x\s*(.*)$/i);
                     const qty = countMatch ? parseInt(countMatch[1], 10) : 1;
@@ -646,11 +657,12 @@ window.addEventListener('unhandledrejection', (event) => {
             if (el) el.addEventListener(event, handler);
         });
 
-        document.getElementById('logout-btn').addEventListener('click', async () => {
-            const { client } = await import('./supaBase.js');
-            await client.auth.signOut();
-            window.location.replace('./');
-        });
+       document.getElementById('logout-btn').addEventListener('click', async () => {
+                await inventoryScanner.leave();
+                const { client } = await import('./supaBase.js');
+                await client.auth.signOut();
+                window.location.replace('./');
+            });
 
         // ==========================================
         // COUPONS MANAGEMENT

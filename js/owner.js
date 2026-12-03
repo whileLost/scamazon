@@ -2,15 +2,16 @@ window.addEventListener('unhandledrejection', (event) => {
             console.error('Uncaught Async Error:', event.reason);
         });
 
-        const state = {
-            listings: [],
-            storefronts: [],
-            workers: [],
-            orders: []
-        };
+       const state = {
+        listings: [],
+        storefronts: [],
+        workers: [],
+        orders: []
+    };
 
-        let onConfirmDelete = null;
-        let pendingWorker = null;
+    const inventoryScanner = window.createInventoryScanner();
+    let onConfirmDelete = null;
+    let pendingWorker = null;
 
         function sanitizeHtml(str) {
             if (!str && str !== 0) return '';
@@ -63,6 +64,7 @@ window.addEventListener('unhandledrejection', (event) => {
 
         function switchTab(tab) {
             toggleMobileSidebar(false);
+            if (tab !== 'scanner') inventoryScanner.leave();
             document.querySelectorAll('.tab-pane').forEach(el => {
                 el.classList.add('hidden');
                 el.setAttribute('hidden', '');
@@ -91,8 +93,9 @@ window.addEventListener('unhandledrejection', (event) => {
             });
 
             const titles = {
-                listings: 'Manage Listings',
+                scanner: 'Barcode Scanner',
                 coupons: 'Coupons & Discounts',
+                listings: 'Manage Listings',
                 storefronts: 'Manage Storefronts',
                 workers: 'Manage Workers',
                 orders: 'Orders & Fulfillment',
@@ -101,6 +104,13 @@ window.addEventListener('unhandledrejection', (event) => {
             document.getElementById('page-heading').textContent = titles[tab] || 'Dashboard';
 
             if (tab === 'coupons') {
+                const message = document.getElementById('coupon-message');
+
+                if (message) {
+                    message.textContent = '';
+                    message.className = 'text-xs font-semibold mt-4';
+                }
+
                 loadCoupons();
             }
         }
@@ -127,6 +137,7 @@ window.addEventListener('unhandledrejection', (event) => {
                     return;
                 }
 
+                inventoryScanner.authorize(client, user.role);
                 document.getElementById('user-display').textContent = session.user.email;
                 await loadAll();
             } catch (err) {
@@ -159,26 +170,48 @@ window.addEventListener('unhandledrejection', (event) => {
         }
 
         function syncDropdowns() {
-            const activeOptions = state.storefronts
-                .filter(s => s.status === 'Active')
-                .map(s => `<option value="${sanitizeHtml(s.name)}">${sanitizeHtml(s.name)}</option>`)
-                .join('');
+    const activeOptions = state.storefronts
+        .filter(s => s.status === 'Active')
+        .sort((a, b) =>
+            String(a.name).localeCompare(
+                String(b.name),
+                undefined,
+                { sensitivity: 'base' }
+            )
+        )
+        .map(s => `<option value="${sanitizeHtml(s.name)}">${sanitizeHtml(s.name)}</option>`)
+        .join('');
 
-            ['filter-storefront', 'worker-filter-storefront'].forEach(id => {
-                const el = document.getElementById(id);
-                if (el) el.innerHTML = '<option value="">All Storefronts</option>' + activeOptions;
-            });
+    function replaceOptions(id, prefix = '') {
+            const select = document.getElementById(id);
+            if (!select) return;
 
-            const couponDropdown = document.getElementById('coupon-storefront');
-            if (couponDropdown) {
-                couponDropdown.innerHTML = '<option value="">Select Storefront</option>' + activeOptions;
+            const previous = select.value;
+
+            select.innerHTML = prefix + activeOptions;
+
+            if ([...select.options].some(option => option.value === previous)) {
+                select.value = previous;
             }
-
-            ['modal-storefront', 'worker-storefront'].forEach(id => {
-                const el = document.getElementById(id);
-                if (el) el.innerHTML = activeOptions;
-            });
         }
+
+        ['filter-storefront', 'worker-filter-storefront'].forEach(id =>
+            replaceOptions(id, '<option value="">All Storefronts</option>')
+        );
+
+        replaceOptions(
+            'coupon-storefront',
+            '<option value="">Select Storefront</option>'
+        );
+
+        ['modal-storefront', 'worker-storefront'].forEach(id =>
+            replaceOptions(id)
+        );
+
+        inventoryScanner.setStorefronts(
+            state.storefronts.map(s => s.name)
+        );
+    }
 
         // ==========================================
         // COUPONS & DISCOUNTS
@@ -605,8 +638,8 @@ window.addEventListener('unhandledrejection', (event) => {
         }
 
         document.getElementById('listing-form').addEventListener('submit', async (e) => {
-            const { client } = await import('./supaBase.js');
             e.preventDefault();
+            const { client } = await import('./supaBase.js');
             const btn = document.getElementById('modal-submit-btn');
             const err = document.getElementById('listingError');
             btn.disabled = true;
@@ -1054,9 +1087,10 @@ window.addEventListener('unhandledrejection', (event) => {
         });
 
         document.getElementById('logout-btn').addEventListener('click', async () => {
-            const { client } = await import('./supaBase.js');
-            await client.auth.signOut();
-            window.location.replace('./');
-        });
+        await inventoryScanner.leave();
+        const { client } = await import('./supaBase.js');
+        await client.auth.signOut();
+        window.location.replace('./');
+    });
 
         init();

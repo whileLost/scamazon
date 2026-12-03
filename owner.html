@@ -193,7 +193,7 @@
                             <option value="">All Storefronts</option>
                         </select>
                     </div>
-                    <button onclick="showModal('listing-modal')" class="inline-flex items-center justify-center px-5 py-2.5 bg-amber-500 hover:bg-amber-400 active:bg-amber-600 text-slate-950 text-xs sm:text-sm font-bold rounded-xl shadow-sm hover:shadow transition-all focus:outline-none focus:ring-2 focus:ring-amber-500">
+                    <button onclick="openNewListing()" class="inline-flex items-center justify-center px-5 py-2.5 bg-amber-500 hover:bg-amber-400 active:bg-amber-600 text-slate-950 text-xs sm:text-sm font-bold rounded-xl shadow-sm hover:shadow transition-all focus:outline-none focus:ring-2 focus:ring-amber-500">
                         Add Listing
                     </button>
                 </div>
@@ -241,7 +241,7 @@
                             <option value="Inactive">Inactive</option>
                         </select>
                     </div>
-                    <button onclick="showModal('storefront-modal')" class="inline-flex items-center justify-center px-5 py-2.5 bg-amber-500 hover:bg-amber-400 active:bg-amber-600 text-slate-950 text-xs sm:text-sm font-bold rounded-xl shadow-sm hover:shadow transition-all focus:outline-none focus:ring-2 focus:ring-amber-500">
+                    <button onclick="openNewStorefront()" class="inline-flex items-center justify-center px-5 py-2.5 bg-amber-500 hover:bg-amber-400 active:bg-amber-600 text-slate-950 text-xs sm:text-sm font-bold rounded-xl shadow-sm hover:shadow transition-all focus:outline-none focus:ring-2 focus:ring-amber-500">
                         Add Storefront
                     </button>
                 </div>
@@ -355,7 +355,7 @@
             <section id="pane-sales" class="tab-pane hidden space-y-6" hidden>
                 <div class="grid grid-cols-1 sm:grid-cols-3 gap-3 sm:gap-4">
                     <div class="bg-white dark:bg-slate-900 p-5 rounded-2xl border border-slate-200/80 dark:border-slate-800 shadow-sm transition-colors">
-                        <p class="text-xs font-semibold text-slate-500 dark:text-slate-400">Estimated Revenue</p>
+                        <p class="text-xs font-semibold text-slate-500 dark:text-slate-400">Recorded Revenue (Before Tax)</p>
                         <p id="stat-sales-rev" class="text-2xl sm:text-3xl font-black tracking-tight text-emerald-600 dark:text-emerald-400 mt-1 tabular-nums">$0.00</p>
                     </div>
                     <div class="bg-white dark:bg-slate-900 p-5 rounded-2xl border border-slate-200/80 dark:border-slate-800 shadow-sm transition-colors">
@@ -572,7 +572,7 @@
                     </div>
                     <div>
                         <label class="block text-xs font-bold text-slate-700 dark:text-slate-300 uppercase tracking-wider mb-1.5">Price ($)</label>
-                        <input type="number" step="0.01" id="modal-price" required class="w-full border border-slate-300 dark:border-slate-700 rounded-xl px-4 py-2.5 text-sm text-slate-900 dark:text-white bg-white dark:bg-slate-800 focus:ring-2 focus:ring-amber-500 focus:outline-none transition-all placeholder:text-slate-400 dark:placeholder:text-slate-500">
+                        <input type="number" step="0.01" min="0" id="modal-price" required class="w-full border border-slate-300 dark:border-slate-700 rounded-xl px-4 py-2.5 text-sm text-slate-900 dark:text-white bg-white dark:bg-slate-800 focus:ring-2 focus:ring-amber-500 focus:outline-none transition-all placeholder:text-slate-400 dark:placeholder:text-slate-500">
                     </div>
                 </div>
                 <div class="grid grid-cols-2 gap-4">
@@ -794,7 +794,8 @@
 
     <script type="module" src="./js/shared-portal.js"></script>
     <script src="js/shared-scanner.js?v=2.0.2"></script>
-    <script src="js/owner.js?v=2.0.2"></script>
+    <script src="js/order-finance.js?v=1"></script>
+    <script src="js/owner.js?v=2.0.5-demo-fixes"></script>
     <script src="js/branch-switcher.js?v=2.0.1" defer></script>
 </body>
 </html>

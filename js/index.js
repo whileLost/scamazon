@@ -26,6 +26,65 @@ function toggleDarkMode()
         let cart = [];
         let appliedCoupon = null;
         let trackedOrderCache = null;
+        let selectedTrackingOrder = null;
+        let selectedTrackingData = null;
+        let trackingRequest = 0;
+        let historyRequest = 0;
+        let customerSync = null;
+        let checkoutInProgress = false;
+        let couponBusy = false;
+        let couponValidationVersion = 0;
+        let couponTimer;
+        let lastCouponCartSignature = null;
+        const cartSyncNotices = new Map();
+
+        async function startCustomerSync() {
+            if (customerSync) return;
+            const { client } = await import('./supaBase.js');
+            const { startLiveSync } = await import('./live-sync.js');
+            customerSync = startLiveSync({
+                client, name: 'customer', tables: ['orders', 'listings', 'storefronts', 'coupons'],
+                onConnection: connected => {
+                    const indicator = document.getElementById('tracking-sync-indicator');
+                    if (indicator) indicator.textContent = connected ? '● Live updates' : 'Auto-refresh';
+                },
+                refresh: async () => {
+                    const tracking = document.getElementById('tab-tracking');
+                    if (tracking && !tracking.hidden && currentUser) {
+                        await Promise.allSettled([loadCustomerOrderHistory(true), refreshTrackedOrder(client)]);
+                    }
+                    if (checkoutInProgress) return;
+                    {
+                        const oldStorefronts = JSON.stringify(activeStorefronts);
+                        const oldListings = JSON.stringify(allListings);
+                        const results = await Promise.allSettled([fetchStorefronts(), fetchListings()]);
+                        if (!checkoutInProgress && results.every(r => r.status === 'fulfilled')) {
+                            reconcileCart();
+                            await revalidateAppliedCoupon(client);
+                        }
+                        if (oldStorefronts !== JSON.stringify(activeStorefronts)) populateStorefrontDropdown();
+                        if (oldStorefronts !== JSON.stringify(activeStorefronts) || oldListings !== JSON.stringify(allListings)) renderCatalog();
+                    }
+                }
+            });
+        }
+
+        async function refreshTrackedOrder(client) {
+            const number = selectedTrackingOrder;
+            const user = currentUser;
+            const version = trackingRequest;
+            if (!number || !user) return;
+            const { data, error } = await client.from('orders').select('*').eq('order_number', number).eq('customer_id', user.id).maybeSingle();
+            if (version !== trackingRequest || user !== currentUser || number !== selectedTrackingOrder) return;
+            if (error) throw error;
+            if (data) renderTrackedOrder(data);
+            else {
+                selectedTrackingOrder = null;
+                selectedTrackingData = null;
+                trackedOrderCache = null;
+                document.getElementById('tracking-card').classList.add('hidden');
+            }
+        }
         let cartToastTimer = null;
         let sortMode = 'featured';
         let stockOnlyFilter = false;
@@ -410,6 +469,7 @@ function toggleDarkMode()
 
                     if (data && data.session) {
                         currentUser = {
+                            id: data.session.user.id,
                             email: data.session.user.email,
                             role: 'customer'
                         };
@@ -446,7 +506,7 @@ function toggleDarkMode()
                         .maybeSingle();
 
                     const role = userRecord ? userRecord.role : 'customer';
-                    currentUser = { email, role };
+                    currentUser = { id: authData.user.id, email: authData.user.email, role };
 
                     if (role === 'storefront_owner') {
                         window.location.href = 'storefront.html';
@@ -591,6 +651,7 @@ function toggleDarkMode()
             const shouldOpen = forceState !== undefined ? forceState : !isCurrentlyOpen;
 
             clearTimeout(drawerCloseTimeout);
+            document.body.classList.toggle('cart-drawer-open', shouldOpen);
 
             if (shouldOpen) {
                 drawer.classList.remove('pointer-events-none');
@@ -645,6 +706,9 @@ function toggleDarkMode()
 
                 // Listen for Auth state changes including password recovery
                 client.auth.onAuthStateChange(async (event, session) => {
+                    if (event === 'SIGNED_OUT' && currentUser) {
+                        clearCustomerSession();
+                    }
                     if (event === 'PASSWORD_RECOVERY') {
                         openBuiltInAuth('recovery', 'Please enter your new password below.');
                     }
@@ -667,6 +731,7 @@ function toggleDarkMode()
                         .maybeSingle();
 
                     currentUser = {
+                        id: session.user.id,
                         email: session.user.email,
                         role: userRecord ? userRecord.role : 'customer'
                     };
@@ -679,7 +744,9 @@ function toggleDarkMode()
             }
 
             updateNavAuthUI();
-            await loadInitialData();
+            try { await loadInitialData(); }
+            catch (err) { console.warn('Initial catalog load failed:', err); }
+            await startCustomerSync();
         }
 
         function updateNavAuthUI() {
@@ -720,6 +787,7 @@ function toggleDarkMode()
             loadCartFromStorage();
             updateCartUI();
             await Promise.all([fetchStorefronts(), fetchListings()]);
+            reconcileCart();
             populateStorefrontDropdown();
             renderCatalog();
         }
@@ -759,6 +827,7 @@ function toggleDarkMode()
                 if (tab === 'tracking') {
                     loadCustomerOrderHistory();
                 }
+                if (customerSync) customerSync.refresh();
             }
 
             if (navs[tab]) {
@@ -792,20 +861,20 @@ function toggleDarkMode()
         // ================= LISTINGS =================
         async function fetchStorefronts() {
             const { client } = await import('./supaBase.js');
-            const { data } = await client.from('storefronts').select('*').eq('status', 'Active');
+            const { data, error } = await client.from('storefronts').select('*').eq('status', 'Active').order('name');
+            if (error) throw error;
             activeStorefronts = data || [];
         }
 
         async function fetchListings() {
             const { client } = await import('./supaBase.js');
-           const { data } = await client
+           const { data, error } = await client
                 .from('listings')
                 .select('*')
                 .order('created_at', { ascending: false })
                 .order('id', { ascending: true });
+            if (error) throw error;
             allListings = data || [];
-            const badge = document.getElementById('badge-listings');
-            if (badge) badge.textContent = allListings.length;
         }
 
         function populateStorefrontDropdown() {
@@ -838,12 +907,14 @@ function toggleDarkMode()
             const searchTerm = (document.getElementById('catalog-search').value || '').toLowerCase().trim();
 
             const badge = document.getElementById('badge-listings');
-            if (badge) badge.textContent = allListings.length;
+            if (badge) badge.textContent = allListings.filter(l => activeStorefronts.some(sf => sf.name === l.storefront)).length;
 
             const navBranch = document.getElementById('nav-selected-branch');
             if (navBranch) navBranch.textContent = selectedBranch || 'All Storefronts';
 
+            const activeNames = new Set(activeStorefronts.map(sf => sf.name));
             let branchItems = allListings.filter(l => {
+                if (!activeNames.has(l.storefront)) return false;
                 const matchesBranch = !selectedBranch || l.storefront === selectedBranch;
                 const matchesSearch = (l.title || '').toLowerCase().includes(searchTerm) || (l.sku || '').toLowerCase().includes(searchTerm);
                 const matchesStock = !stockOnlyFilter || (l.stock > 0);
@@ -945,7 +1016,70 @@ function toggleDarkMode()
             }).join('');
         }
 
+        // Keep warnings only for listings still present in the cart.
+        function renderCartSyncNotice() {
+            const ids = new Set(cart.map(item => item.id));
+            for (const id of cartSyncNotices.keys()) {
+                if (!ids.has(id)) cartSyncNotices.delete(id);
+            }
+            const notice = document.getElementById('cart-sync-notice');
+            if (!notice) return;
+            const messages = [...cartSyncNotices.values()].flatMap(entry => Object.values(entry));
+            notice.textContent = messages.length
+                ? messages.join(' ') + ' Review the updated total before checkout.' : '';
+            notice.classList.toggle('hidden', messages.length === 0);
+        }
+
+        // Reconcile cart snapshots only against a successfully fetched catalog.
+        function reconcileCart() {
+            const active = new Set(activeStorefronts.map(sf => sf.name));
+            const listings = new Map(allListings.map(item => [item.id, item]));
+            const notices = [];
+            let changed = false;
+            cart = cart.flatMap(item => {
+                const latest = listings.get(item.id);
+                const stock = Number(latest?.stock);
+                if (!latest || !active.has(latest.storefront) || !Number.isFinite(stock) || stock <= 0) {
+                    notices.push(`${item.title} is no longer available and was removed.`);
+                    changed = true;
+                    return [];
+                }
+                const qty = Math.min(item.qty, stock);
+                const updates = {};
+                if (Number(item.price) !== Number(latest.price)) {
+                    updates.price = `${item.title}: $${Number(item.price).toFixed(2)} → $${Number(latest.price).toFixed(2)}.`;
+                }
+                if (qty !== item.qty) updates.quantity = `${item.title}: quantity adjusted to ${qty}.`;
+                if (item.storefront !== latest.storefront) updates.storefront = `${item.title}: fulfillment storefront changed.`;
+                if (Object.keys(updates).length) {
+                    cartSyncNotices.set(item.id, { ...cartSyncNotices.get(item.id), ...updates });
+                    notices.push(...Object.values(updates));
+                }
+                const updated = { ...latest, qty };
+                if (JSON.stringify(item) !== JSON.stringify(updated)) changed = true;
+                return [updated];
+            });
+            if (notices.length && appliedCoupon) {
+                appliedCoupon = null;
+                const input = document.getElementById('cart-coupon-input');
+                const feedback = document.getElementById('coupon-feedback');
+                if (input) input.value = '';
+                if (feedback) {
+                    feedback.textContent = 'Please reapply your coupon to the updated cart.';
+                    feedback.className = 'text-xs text-amber-600 dark:text-amber-400 mt-1 block';
+                }
+                syncCouponUI();
+                notices.push('Please reapply your coupon to the updated cart.');
+            }
+            if (changed) { saveCartToStorage(); updateCartUI(); }
+            if (notices.length) {
+                showToast('Your cart has changed', 'error', notices.join(' '));
+            }
+            return notices.length > 0;
+        }
+
         function addToCart(listingId) {
+            if (checkoutInProgress) return;
             const item = allListings.find(l => l.id === listingId);
             if (!item || item.stock <= 0) return;
 
@@ -969,6 +1103,7 @@ function toggleDarkMode()
 
         /* --- CART QUANTITY MODIFIERS --- */
         function changeCartQty(id, delta) {
+            if (checkoutInProgress) return;
             const cartItem = cart.find(c => c.id === id);
             if (!cartItem) return;
 
@@ -992,6 +1127,7 @@ function toggleDarkMode()
         }
 
         function setCartQtyManual(id, rawVal) {
+            if (checkoutInProgress) return;
             const cartItem = cart.find(c => c.id === id);
             if (!cartItem) return;
 
@@ -1004,6 +1140,7 @@ function toggleDarkMode()
                 return;
             }
 
+            if (maxStock <= 0) { removeFromCart(id); return; }
             if (val > maxStock) {
                 showToast(`Cannot add more than ${maxStock} units currently in stock.`, 'error');
                 val = maxStock;
@@ -1015,6 +1152,7 @@ function toggleDarkMode()
         }
 
 function updateCartUI() {
+            renderCartSyncNotice();
             const count = cart.reduce((sum, i) => sum + i.qty, 0);
 
             const badge = document.getElementById('cart-badge');
@@ -1023,7 +1161,7 @@ function updateCartUI() {
             if (counter) counter.textContent = count;
 
             // Partition items by branch
-            const branchMap = {};
+            const branchMap = Object.create(null);
             cart.forEach(item => {
                 const b = item.storefront || 'Storefront';
                 if (!branchMap[b]) branchMap[b] = [];
@@ -1060,6 +1198,8 @@ function updateCartUI() {
 
             if (cart.length === 0) {
                 appliedCoupon = null;
+                const couponInput = document.getElementById('cart-coupon-input');
+                if (couponInput) couponInput.value = '';
                 const discountRow = document.getElementById('cart-discount-row');
                 if (discountRow) discountRow.classList.add('hidden');
                 syncCouponUI();
@@ -1172,7 +1312,7 @@ function updateCartUI() {
 
                 if (eligibleItems.length > 0 && eligibleSubtotal > 0) {
                     if (appliedCoupon.discountType === 'percent') {
-                        discountAmount = eligibleSubtotal * (appliedCoupon.discountValue / 100);
+                        discountAmount = calculateCartAmounts(cart, appliedCoupon).discount / 100;
                     } else {
                         discountAmount = Math.min(eligibleSubtotal, appliedCoupon.discountValue);
                     }
@@ -1207,14 +1347,26 @@ function updateCartUI() {
                 if (discountRow) discountRow.classList.add('hidden');
             }
 
-            const netSubtotal = Math.max(0, subtotal - discountAmount);
-            const tax = netSubtotal * 0.0825;
-            const totalWithTax = netSubtotal + tax;
+            // The RPC rounds discounts and tax separately for each storefront.
+            const cents = calculateCartAmounts(cart, appliedCoupon);
+            const tax = cents.tax / 100;
+            const totalWithTax = cents.total / 100;
 
             if (subtotalEl) subtotalEl.textContent = `$${subtotal.toFixed(2)}`;
             if (taxEl) taxEl.textContent = `$${tax.toFixed(2)}`;
             totalEl.textContent = `$${totalWithTax.toFixed(2)}`;
-            orderBtn.disabled = false;
+            orderBtn.disabled = checkoutInProgress || couponBusy;
+            const signature = couponCartSignature();
+            if (appliedCoupon && signature !== lastCouponCartSignature && !checkoutInProgress && !couponBusy) {
+                lastCouponCartSignature = signature;
+                clearTimeout(couponTimer);
+                couponTimer = setTimeout(async () => {
+                    try {
+                        const { client } = await import('./supaBase.js');
+                        await revalidateAppliedCoupon(client);
+                    } catch (err) { console.warn('Coupon refresh failed:', err); }
+                }, 250);
+            }
         }
 
         function syncCouponUI() {
@@ -1237,196 +1389,127 @@ function updateCartUI() {
         }
         window.syncCouponUI = syncCouponUI;
 
-        async function applyCartCoupon() {
-            const input = document.getElementById('cart-coupon-input');
+        function couponCartSignature() {
+            return JSON.stringify(cart.map(i => [i.id, i.storefront, Number(i.price), i.qty]));
+        }
+
+        function calculateCartAmounts(items, coupon) {
+            const subtotals = new Map();
+            for (const item of items) {
+                const amount = Math.round(Number(item.price) * 100) * Number(item.qty);
+                subtotals.set(item.storefront, (subtotals.get(item.storefront) || 0) + amount);
+            }
+            let subtotal = 0, discount = 0, tax = 0;
+            for (const [storefront, amount] of subtotals) {
+                subtotal += amount;
+                let reduction = 0;
+                if (coupon && coupon.storefront === storefront) {
+                    reduction = coupon.discountType === 'percent'
+                        ? Math.round(amount * coupon.discountValue / 100 + 1e-9)
+                        : Math.round(coupon.discountValue * 100);
+                    reduction = Math.max(0, Math.min(amount, reduction));
+                }
+                discount += reduction;
+                tax += Math.round((amount - reduction) * 825 / 10000);
+            }
+            return { subtotal, discount, tax, total: subtotal - discount + tax };
+        }
+
+        function couponFeedback(message, success = false) {
             const feedback = document.getElementById('coupon-feedback');
-            const applyBtn = document.getElementById('apply-coupon-btn');
+            if (!feedback) return;
+            feedback.textContent = message;
+            feedback.className = `text-xs mt-1 ${success ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-700 dark:text-amber-400'}`;
+        }
 
-            if (!input || !feedback) return;
+        async function validateCouponForBranch(client, code, storefront, items) {
+            const subtotal = calculateCartAmounts(items.filter(i => i.storefront === storefront), null).subtotal / 100;
+            const { data, error } = await client.rpc('validate_coupon', {
+                p_code: code, p_storefront: storefront, p_subtotal: subtotal
+            });
+            if (error) throw error;
+            const result = Array.isArray(data) ? data[0] : data;
+            if (!result) throw new Error('Coupon validation returned no result.');
+            const value = Number(result.discount_value);
+            if (result.is_valid && (!['percent', 'fixed'].includes(result.discount_type) || !Number.isFinite(value) || value <= 0 || (result.discount_type === 'percent' && value > 100))) {
+                return { is_valid: false, message: 'This coupon has an invalid discount amount.' };
+            }
+            return result;
+        }
 
-            const code = input.value.trim().toUpperCase();
+        async function revalidateAppliedCoupon(client, duringCheckout = false) {
+            if (!appliedCoupon || couponBusy || (checkoutInProgress && !duringCheckout)) return false;
+            const coupon = appliedCoupon;
+            const signature = couponCartSignature();
+            const version = ++couponValidationVersion;
+            const items = cart.map(i => ({ ...i }));
+            const result = await validateCouponForBranch(client, coupon.code, coupon.storefront, items);
+            if (version !== couponValidationVersion || coupon !== appliedCoupon || signature !== couponCartSignature() || (!duringCheckout && checkoutInProgress)) return false;
+            if (!result.is_valid) {
+                appliedCoupon = null;
+                syncCouponUI();
+                couponFeedback(result.message || 'Coupon is no longer valid. Review the updated total.');
+                updateCartUI();
+                showToast('Coupon no longer available', 'error', 'Review the updated total before checkout.');
+                return true;
+            }
+            const value = Number(result.discount_value);
+            if (coupon.discountType !== result.discount_type || coupon.discountValue !== value) {
+                appliedCoupon = { ...coupon, discountType: result.discount_type, discountValue: value };
+                couponFeedback('Coupon discount changed. Review the updated total.');
+                updateCartUI();
+                return true;
+            }
+            return false;
+        }
 
-            feedback.textContent = '';
-            feedback.className = 'text-xs mt-1';
-
-            if (!code) {
-                removeCartCoupon();
-                feedback.textContent = 'Please enter a coupon code.';
-                feedback.classList.add('text-rose-600', 'dark:text-rose-400');
-                feedback.classList.remove('hidden');
+        async function applyCartCoupon() {
+            if (checkoutInProgress || couponBusy) return;
+            const input = document.getElementById('cart-coupon-input');
+            const btn = document.getElementById('apply-coupon-btn');
+            const code = input?.value.trim().toUpperCase();
+            if (!code || !cart.length) {
+                couponFeedback(!code ? 'Please enter a coupon code.' : 'Add items before applying a coupon.');
                 return;
             }
-
-            if (cart.length === 0) {
-                feedback.textContent = 'Add items to your cart before applying a coupon.';
-                feedback.classList.add('text-rose-600', 'dark:text-rose-400');
-                feedback.classList.remove('hidden');
-                return;
-            }
-
-            if (applyBtn) {
-                applyBtn.disabled = true;
-                applyBtn.textContent = '...';
-            }
-
+            const version = ++couponValidationVersion;
+            const signature = couponCartSignature();
+            const items = cart.map(i => ({ ...i }));
+            couponBusy = true;
+            if (btn) { btn.disabled = true; btn.textContent = '...'; }
+            updateCartUI();
             try {
                 const { client } = await import('./supaBase.js');
-
-                // The redesigned cart may contain products from multiple storefronts.
-                // Validate this code securely against each storefront represented
-                // in the cart.
-                const storefronts = [
-                    ...new Set(
-                        cart
-                            .map(item => item.storefront)
-                            .filter(Boolean)
-                    )
-                ];
-
-                const validMatches = [];
-                const invalidMessages = [];
-
-                for (const storefront of storefronts) {
-                    const storefrontSubtotal = cart
-                        .filter(item => item.storefront === storefront)
-                        .reduce(
-                            (sum, item) =>
-                                sum +
-                                (
-                                    (parseFloat(item.price) || 0) *
-                                    (parseInt(item.qty, 10) || 0)
-                                ),
-                            0
-                        );
-
-                    const { data, error } = await client.rpc(
-                        'validate_coupon',
-                        {
-                            p_code: code,
-                            p_storefront: storefront,
-                            p_subtotal: storefrontSubtotal
-                        }
-                    );
-
-                    if (error) {
-                        throw error;
-                    }
-
-                    const result = Array.isArray(data)
-                        ? data[0]
-                        : data;
-
-                    if (result?.is_valid) {
-                        validMatches.push({
-                            storefront,
-                            result
-                        });
-                    } else if (result?.message) {
-                        invalidMessages.push(result.message);
-                    }
-                }
-
-                // Same coupon code existing for multiple storefronts in the same
-                // mixed cart would be ambiguous for the current UI.
-                if (validMatches.length > 1) {
-                    appliedCoupon = null;
-
-                    feedback.textContent =
-                        `Coupon "${code}" is valid for more than one storefront in your cart. ` +
-                        'Please check out one storefront at a time when using this code.';
-
-                    feedback.classList.add(
-                        'text-rose-600',
-                        'dark:text-rose-400'
-                    );
-
-                    syncCouponUI();
-                    updateCartUI();
+                const branches = [...new Set(items.map(i => i.storefront).filter(Boolean))];
+                const results = await Promise.all(branches.map(async storefront => ({ storefront, result: await validateCouponForBranch(client, code, storefront, items) })));
+                if (version !== couponValidationVersion || signature !== couponCartSignature() || input.value.trim().toUpperCase() !== code) {
+                    if (cart.length) couponFeedback('Your cart changed. Please apply the coupon again.');
                     return;
                 }
-
-                if (validMatches.length === 0) {
+                const valid = results.filter(x => x.result.is_valid);
+                if (valid.length !== 1) {
                     appliedCoupon = null;
-
-                    // Prefer a meaningful validation error such as expiration,
-                    // minimum purchase, or usage limit over "Coupon not found."
-                    const usefulMessage =
-                        invalidMessages.find(
-                            message => message !== 'Coupon not found.'
-                        ) ||
-                        invalidMessages[0] ||
-                        'Coupon not found.';
-
-                    feedback.textContent = usefulMessage;
-
-                    feedback.classList.add(
-                        'text-rose-600',
-                        'dark:text-rose-400'
-                    );
-
-                    syncCouponUI();
-                    updateCartUI();
+                    couponFeedback(valid.length > 1 ? 'This code matches multiple storefronts. Check out one storefront at a time.' : (results.find(x => x.result.message !== 'Coupon not found.')?.result.message || 'Coupon not found.'));
                     return;
                 }
-
-                const match = validMatches[0];
-                const result = match.result;
-
-                appliedCoupon = {
-                    code,
-                    storefront: match.storefront,
-                    discountType: result.discount_type,
-                    discountValue: Number(result.discount_value)
-                };
-
-                const discountDesc =
-                    result.discount_type === 'percent'
-                        ? `${Number(result.discount_value)}%`
-                        : `$${Number(result.discount_value).toFixed(2)}`;
-
-                feedback.textContent =
-                    `Coupon applied! ${discountDesc} off eligible items from ${match.storefront}.`;
-
-                feedback.classList.add(
-                    'text-emerald-600',
-                    'dark:text-emerald-400'
-                );
-
-                feedback.classList.remove('hidden');
-
-                syncCouponUI();
-                updateCartUI();
-
+                const { storefront, result } = valid[0];
+                appliedCoupon = { code, storefront, discountType: result.discount_type, discountValue: Number(result.discount_value) };
+                lastCouponCartSignature = signature;
+                couponFeedback(`Coupon applied to eligible items from ${storefront}.`, true);
             } catch (err) {
-                appliedCoupon = null;
-
-                feedback.textContent =
-                    'Could not validate coupon: ' +
-                    (err.message || 'Unknown error.');
-
-                feedback.classList.add(
-                    'text-rose-600',
-                    'dark:text-rose-400'
-                );
-
-                feedback.classList.remove('hidden');
-
+                if (signature === couponCartSignature()) couponFeedback('Could not validate coupon: ' + (err.message || 'Try again.'));
+            } finally {
+                couponBusy = false;
+                if (btn) btn.disabled = false;
                 syncCouponUI();
                 updateCartUI();
-
-            } finally {
-                if (applyBtn) {
-                    applyBtn.disabled = false;
-
-                    if (!appliedCoupon) {
-                        applyBtn.textContent = 'Apply';
-                    }
-                }
             }
         }
         window.applyCartCoupon = applyCartCoupon;
 
         function removeCartCoupon() {
+            if (checkoutInProgress) return;
+            ++couponValidationVersion;
             appliedCoupon = null;
             const input = document.getElementById('cart-coupon-input');
             const feedback = document.getElementById('coupon-feedback');
@@ -1444,12 +1527,14 @@ function updateCartUI() {
         window.removeCartCoupon = removeCartCoupon;
 
         function removeFromCart(id) {
+            if (checkoutInProgress) return;
             cart = cart.filter(c => c.id !== id);
             saveCartToStorage();
             updateCartUI();
         }
 
         async function placeOrder() {
+            if (checkoutInProgress || couponBusy) return;
             if (!currentUser) {
                 if (typeof toggleCartDrawer === 'function') {
                     toggleCartDrawer(false);
@@ -1464,15 +1549,35 @@ function updateCartUI() {
                 return;
             }
 
-            const { client } = await import('./supaBase.js');
-
+            checkoutInProgress = true;
             const orderBtn = document.getElementById('order-btn');
+            orderBtn.disabled = true;
+            orderBtn.textContent = 'Checking prices and stock...';
+            const user = currentUser;
+            let client;
+            try {
+                ({ client } = await import('./supaBase.js'));
+                await Promise.all([fetchStorefronts(), fetchListings()]);
+                populateStorefrontDropdown();
+                renderCatalog();
+                if (currentUser !== user || reconcileCart() || !cart.length) return;
+                if (await revalidateAppliedCoupon(client, true)) return;
+                if (currentUser !== user || !cart.length) return;
+            } catch (err) {
+                showToast('Could not verify prices, stock or coupon', 'error', 'No order placed. Please try again.');
+                return;
+            } finally {
+                checkoutInProgress = false;
+                orderBtn.disabled = !cart.length;
+                orderBtn.textContent = 'Proceed to Checkout • Place Delivery Order';
+            }
+            checkoutInProgress = true;
             orderBtn.disabled = true;
             orderBtn.textContent = 'Processing Order...';
 
             // Keep the redesigned multi-storefront behavior.
             // Each storefront becomes its own secure order.
-            const branchMap = {};
+            const branchMap = Object.create(null);
 
             cart.forEach(item => {
                 const branch = item.storefront || 'Storefront';
@@ -1488,6 +1593,7 @@ function updateCartUI() {
 
             try {
                 for (const [branch, items] of Object.entries(branchMap)) {
+                    if (currentUser !== user) throw new Error('Your session changed. Sign in again to complete checkout.');
 
                     // Only send IDs + quantities.
                     // Price, stock, title, SKU, storefront and totals
@@ -1621,16 +1727,7 @@ function updateCartUI() {
                     if (listEl) {
                         listEl.innerHTML = `
                             <button
-                                onclick="viewReceiptDirect(
-                                    '${sanitizeHtml(single.orderNum)}',
-                                    '${sanitizeHtml(single.branch)}',
-                                    '${sanitizeHtml(single.items)}',
-                                    '${single.total}',
-                                    '${single.subtotal}',
-                                    '${single.tax}',
-                                    '${single.discount}',
-                                    '${sanitizeHtml(single.couponCode || '')}'
-                                )"
+                                data-receipt-order="${sanitizeHtml(single.orderNum)}"
                                 class="w-full inline-flex items-center justify-center gap-2 py-2.5 px-4 bg-amber-500/10 hover:bg-amber-500/20 text-amber-500 dark:text-amber-400 border border-amber-500/30 text-xs font-bold rounded-xl transition-colors"
                             >
                                 <svg
@@ -1689,16 +1786,7 @@ function updateCartUI() {
                                 </div>
 
                                 <button
-                                    onclick="viewReceiptDirect(
-                                        '${sanitizeHtml(order.orderNum)}',
-                                        '${sanitizeHtml(order.branch)}',
-                                        '${sanitizeHtml(order.items)}',
-                                        '${order.total}',
-                                        '${order.subtotal}',
-                                        '${order.tax}',
-                                        '${order.discount}',
-                                        '${sanitizeHtml(order.couponCode || '')}'
-                                    )"
+                                    data-receipt-order="${sanitizeHtml(order.orderNum)}"
                                     class="px-3 py-1.5 bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold rounded-lg text-xs shrink-0 transition-colors"
                                 >
                                     View Receipt
@@ -1720,9 +1808,9 @@ function updateCartUI() {
 
                 toggleCartDrawer(false);
 
-                // Reload trusted stock values from Supabase.
-                await fetchListings();
-                renderCatalog();
+                // The order already succeeded; a refresh failure is not a checkout failure.
+                try { await fetchListings(); renderCatalog(); }
+                catch (err) { console.warn('Post-order catalog refresh failed:', err); }
 
             } catch (err) {
 
@@ -1736,8 +1824,8 @@ function updateCartUI() {
                 saveCartToStorage();
                 updateCartUI();
 
-                await fetchListings();
-                renderCatalog();
+                try { await fetchListings(); renderCatalog(); }
+                catch (refreshErr) { console.warn('Catalog refresh failed:', refreshErr); }
 
                 const message =
                     err?.message ||
@@ -1759,7 +1847,8 @@ function updateCartUI() {
                 }
 
             } finally {
-                orderBtn.disabled = false;
+                checkoutInProgress = false;
+                orderBtn.disabled = !cart.length;
                 orderBtn.textContent =
                     'Proceed to Checkout • Place Delivery Order';
             }
@@ -1769,23 +1858,31 @@ function updateCartUI() {
             document.getElementById('confirmation-modal').classList.add('hidden');
         }
 
-        function viewReceiptDirect(orderNum, branchName, itemsString, total, subtotal, tax, discount, couponCode) {
-            closeConfirmationModal();
-            const branch = activeStorefronts.find(s => s.name === branchName);
-            trackedOrderCache = {
-                order_number: orderNum,
-                storefront: branchName,
-                items: itemsString,
-                total: total,
-                subtotal: subtotal,
-                tax: tax,
-                discount: discount || '0.00',
-                coupon_code: couponCode || null,
-                created_at: new Date().toISOString()
-            };
-            openReceiptModal();
+        async function viewReceiptDirect(orderNum) {
+            const user = currentUser;
+            if (!user || !user.id) return;
+            const request = ++receiptRequest;
+            try {
+                const { client } = await import('./supaBase.js');
+                const { data, error } = await client.from('orders').select('*')
+                    .eq('order_number', orderNum).eq('customer_id', user.id).maybeSingle();
+                if (user !== currentUser || request !== receiptRequest) return;
+                if (error || !data) throw error || new Error('Order unavailable.');
+                trackedOrderCache = data;
+                closeConfirmationModal();
+                openReceiptModal();
+            } catch (err) {
+                if (user === currentUser && request === receiptRequest) showToast('Unable to load receipt. Please try again.', 'error');
+            }
         }
+        let receiptRequest = 0;
         window.viewReceiptDirect = viewReceiptDirect;
+        document.addEventListener('click', event => {
+            const receipt = event.target.closest('[data-receipt-order]');
+            if (receipt) viewReceiptDirect(receipt.dataset.receiptOrder);
+            const track = event.target.closest('[data-track-order]');
+            if (track) selectHistoryOrder(track.dataset.trackOrder);
+        });
 
         /* --- REGISTERED CUSTOMER ORDER HISTORY --- */
         function getCustomerOrdersStorageKey() {
@@ -1808,12 +1905,15 @@ function updateCartUI() {
             }
         }
 
-        async function loadCustomerOrderHistory() {
+        async function loadCustomerOrderHistory(silent = false) {
+            const request = ++historyRequest;
+            const user = currentUser;
             const listContainer = document.getElementById('order-history-list');
             const countBadge = document.getElementById('history-count-badge');
             if (!listContainer) return;
 
             if (!currentUser) {
+                delete listContainer.dataset.syncMarkup;
                 listContainer.innerHTML = `
                     <div class="p-8 text-center rounded-2xl bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 space-y-3">
                         <div class="w-10 h-10 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 flex items-center justify-center mx-auto">
@@ -1834,100 +1934,45 @@ function updateCartUI() {
                 return;
             }
 
-            const key = getCustomerOrdersStorageKey();
             let storedOrders = [];
-            try {
-                const saved = localStorage.getItem(key);
-                if (saved) storedOrders = JSON.parse(saved);
-            } catch (e) {
-                console.error('Failed to parse customer orders from storage:', e);
+            if (!silent) {
+                delete listContainer.dataset.syncMarkup;
+                listContainer.innerHTML = '<p class="p-4 text-center text-sm">Loading your orders...</p>';
             }
-
-            if (!storedOrders || storedOrders.length === 0) {
-                listContainer.innerHTML = `
-                    <div class="p-8 text-center rounded-2xl bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 space-y-3">
-                        <div class="w-10 h-10 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 flex items-center justify-center mx-auto">
-                            <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
-                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M20 7l-8-4-8 4m16 0l-8 4m8-4v10l-8 4m0-10L4 7m8 4v10M4 7v10l8 4"/>
-                            </svg>
-                        </div>
-                        <p class="text-sm font-bold text-slate-900 dark:text-white">No Placed Orders Found Yet</p>
-                        <p class="text-xs text-slate-500 dark:text-slate-400 max-w-sm mx-auto">
-                            You haven't placed any delivery orders under <span class="font-mono text-slate-700 dark:text-slate-300 font-semibold">${sanitizeHtml(currentUser.email)}</span>. Browse our catalog to get started!
-                        </p>
-                        <button onclick="switchTab('catalog')" class="mt-2 inline-flex items-center px-4 py-2 bg-slate-900 dark:bg-amber-500 text-white dark:text-slate-950 font-bold text-xs rounded-xl hover:bg-slate-800 dark:hover:bg-amber-400 transition-colors">
-                            Explore Catalog
-                        </button>
-                    </div>
-                `;
-                if (countBadge) countBadge.textContent = '0 Orders';
+            try {
+                const { client } = await import('./supaBase.js');
+                if (!user.id) throw new Error('Customer account is unavailable.');
+                const pageSize = 200;
+                for (let offset = 0; ; offset += pageSize) {
+                    const { data, error } = await client.from('orders').select('*')
+                        .eq('customer_id', user.id)
+                        .order('created_at', { ascending: false }).order('id', { ascending: false })
+                        .range(offset, offset + pageSize - 1);
+                    if (request !== historyRequest || user !== currentUser) return;
+                    if (error) throw error;
+                    const page = data || [];
+                    storedOrders.push(...page);
+                    if (page.length < pageSize) break;
+                }
+                if (countBadge) countBadge.textContent = `${storedOrders.length} Order${storedOrders.length === 1 ? '' : 's'}`;
+                if (!storedOrders.length) {
+                    delete listContainer.dataset.syncMarkup;
+                    listContainer.innerHTML = '<p class="p-6 text-center text-sm text-slate-500 dark:text-slate-400">No orders found for your account.</p>';
+                    return;
+                }
+            } catch (err) {
+                if (request !== historyRequest || user !== currentUser) return;
+                console.warn('Order history refresh failed:', err);
+                if (!silent || !listContainer.dataset.syncMarkup) {
+                    delete listContainer.dataset.syncMarkup;
+                    listContainer.innerHTML = '<p class="p-6 text-center text-sm text-slate-500 dark:text-slate-400">Could not load orders. Please try again.</p>';
+                    if (countBadge) countBadge.textContent = 'Unavailable';
+                }
                 return;
             }
 
-            if (countBadge) countBadge.textContent = `${storedOrders.length} Order${storedOrders.length === 1 ? '' : 's'}`;
-
-            listContainer.innerHTML = `
-                <div class="p-4 text-center text-xs text-slate-500 dark:text-slate-400">
-                    Syncing live delivery statuses...
-                </div>
-            `;
-
-
-            // Query live database orders that this customer is still allowed to see.
-            // Because Supabase RLS now restricts customers to their own orders,
-            // any deleted or inaccessible local order references are removed.
-            try {
-                const { client } = await import('./supaBase.js');
-                const orderNumbers = storedOrders.map(o => o.order_number);
-
-                const { data: liveOrders, error } = await client
-                    .from('orders')
-                    .select('*')
-                    .in('order_number', orderNumbers);
-
-                if (error) {
-                    throw error;
-                }
-
-                const liveMap = new Map(
-                    (liveOrders || []).map(order => [
-                        order.order_number,
-                        order
-                    ])
-                );
-
-                storedOrders = storedOrders
-                    .filter(order => liveMap.has(order.order_number))
-                    .map(order => {
-                        const liveOrder = liveMap.get(order.order_number);
-
-                        return {
-                            ...order,
-                            status: liveOrder.status || order.status,
-                            storefront: liveOrder.storefront || order.storefront,
-                            items: liveOrder.items || order.items,
-                            created_at: liveOrder.created_at || order.created_at
-                        };
-                    });
-
-                localStorage.setItem(
-                    key,
-                    JSON.stringify(storedOrders)
-                );
-
-                if (countBadge) {
-                    countBadge.textContent =
-                        `${storedOrders.length} Order${storedOrders.length === 1 ? '' : 's'}`;
-                }
-
-            } catch (syncErr) {
-                console.warn(
-                    'Live order status sync skipped:',
-                    syncErr
-                );
-            }
-
-            listContainer.innerHTML = storedOrders.map(order => {
+            if (request !== historyRequest || user !== currentUser) return;
+            const historyMarkup = storedOrders.map(order => {
                 const displayStatus = order.status === 'Ready for Driver' ? 'Shipped' : (order.status || 'Processing');
 
                 let statusBadge = `
@@ -1977,13 +2022,13 @@ function updateCartUI() {
                                 </p>
                             </div>
                             <div class="flex items-center gap-2 self-start sm:self-auto">
-                                <button type="button" onclick="selectHistoryOrder('${sanitizeHtml(order.order_number)}')" class="inline-flex items-center gap-1.5 px-3 py-1.5 bg-amber-500 hover:bg-amber-400 active:bg-amber-600 text-slate-950 font-bold text-xs rounded-xl shadow-xs transition-colors focus:outline-none focus:ring-2 focus:ring-amber-500">
+                                <button type="button" data-track-order="${sanitizeHtml(order.order_number)}" class="inline-flex items-center gap-1.5 px-3 py-1.5 bg-amber-500 hover:bg-amber-400 active:bg-amber-600 text-slate-950 font-bold text-xs rounded-xl shadow-xs transition-colors focus:outline-none focus:ring-2 focus:ring-amber-500">
                                     <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
                                         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"/>
                                     </svg>
                                     <span>Track Live</span>
                                 </button>
-                                <button type="button" onclick="viewReceiptDirect('${sanitizeHtml(order.order_number)}', '${sanitizeHtml(order.storefront)}', '${sanitizeHtml(order.items)}', '${order.total || '0.00'}', '${order.subtotal || ''}', '${order.tax || ''}', '${order.discount || ''}', '${sanitizeHtml(order.coupon_code || '')}')" class="inline-flex items-center gap-1.5 px-3 py-1.5 border border-slate-300 dark:border-slate-700 hover:border-amber-500 hover:text-amber-600 dark:hover:text-amber-400 text-slate-700 dark:text-slate-300 font-bold text-xs rounded-xl transition-colors focus:outline-none focus:ring-2 focus:ring-amber-500">
+                                <button type="button" data-receipt-order="${sanitizeHtml(order.order_number)}" class="inline-flex items-center gap-1.5 px-3 py-1.5 border border-slate-300 dark:border-slate-700 hover:border-amber-500 hover:text-amber-600 dark:hover:text-amber-400 text-slate-700 dark:text-slate-300 font-bold text-xs rounded-xl transition-colors focus:outline-none focus:ring-2 focus:ring-amber-500">
                                     <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
                                         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M17 17h2a2 2 0 002-2v-4a2 2 0 00-2-2H5a2 2 0 00-2 2v4a2 2 0 002 2h2m2 4h6a2 2 0 002-2v-4a2 2 0 00-2-2H9a2 2 0 00-2 2v4a2 2 0 002 2zm8-12V5a2 2 0 00-2-2H9a2 2 0 00-2 2v4h10z"/>
                                     </svg>
@@ -1999,10 +2044,10 @@ function updateCartUI() {
                                     <p class="font-mono text-xs text-slate-800 dark:text-slate-200 line-clamp-1">${sanitizeHtml((order.items || '').replace(/\s*\[Coupon:[^\]]+\]/gi, '').trim())}</p>
                                 </div>
                             </div>
-                            ${order.total ? `
+                            ${order.total !== null && order.total !== undefined ? `
                                 <div class="text-left sm:text-right shrink-0">
                                     <span class="text-xs font-semibold text-slate-500 dark:text-slate-400 block">Order Total</span>
-                                    <span class="font-mono font-bold text-sm text-slate-900 dark:text-white">$${order.total}</span>
+                                    <span class="font-mono font-bold text-sm text-slate-900 dark:text-white">$${Number(order.total).toFixed(2)}</span>
                                     <span class="text-[10px] text-slate-500 dark:text-slate-400 block font-normal mt-0.5">incl. 8.25% state tax</span>
                                 </div>
                             ` : ''}
@@ -2010,6 +2055,10 @@ function updateCartUI() {
                     </article>
                 `;
             }).join('');
+            if (!silent || listContainer.dataset.syncMarkup !== historyMarkup) {
+                listContainer.innerHTML = historyMarkup;
+                listContainer.dataset.syncMarkup = historyMarkup;
+            }
         }
         window.loadCustomerOrderHistory = loadCustomerOrderHistory;
 
@@ -2027,11 +2076,14 @@ function updateCartUI() {
         // ================= TRACKING & INVOICES =================
         async function trackOrder() {
             if (!currentUser) {
-                openAuthModal('Sign in or register an account to track your orders and view delivery receipts.');
+                pendingPostAuthAction = 'tracking';
+                openBuiltInAuth('signin', 'Sign in or register an account to track your orders and view delivery receipts.');
                 return;
             }
 
+            const user = currentUser;
             const { client } = await import('./supaBase.js');
+            if (user !== currentUser) return;
             const rawQuery = (document.getElementById('tracking-input').value || '').trim();
             if (!rawQuery) return;
 
@@ -2043,19 +2095,26 @@ function updateCartUI() {
                 .toUpperCase();
 
             const normalizedOrderNumber = `Order #${cleanOrderId}`;
+            const request = ++trackingRequest;
+            selectedTrackingOrder = null;
+            selectedTrackingData = null;
 
             const { data, error } = await client
                 .from('orders')
                 .select('*')
                 .eq('order_number', normalizedOrderNumber)
+                .eq('customer_id', user.id)
                 .maybeSingle();
 
+            if (request !== trackingRequest || user !== currentUser) return;
             const errorContainer = document.getElementById('tracking-error');
             const errorText = document.getElementById('tracking-error-text');
 
             if (error || !data) {
+                document.getElementById('tracking-card').classList.add('hidden');
+                trackedOrderCache = null;
                 if (errorContainer && errorText) {
-                    errorText.textContent = `Order "${rawQuery}" was not found. Please verify your order number (e.g. Order #1042).`;
+                    errorText.textContent = error ? 'Unable to retrieve the order. Please try again.' : `Order "${rawQuery}" was not found. Please verify your order number.`;
                     errorContainer.classList.remove('hidden');
                 } else {
                     showToast(`Order "${rawQuery}" was not found.`, 'error');
@@ -2065,7 +2124,14 @@ function updateCartUI() {
 
             if (errorContainer) errorContainer.classList.add('hidden');
 
-            trackedOrderCache = data;
+            selectedTrackingOrder = data.order_number;
+            renderTrackedOrder(data);
+        }
+
+        function renderTrackedOrder(data) {
+            const previous = selectedTrackingData;
+            selectedTrackingData = data;
+            if (previous && JSON.stringify(previous) === JSON.stringify(data) && !document.getElementById('tracking-card').classList.contains('hidden')) return;
             document.getElementById('tracking-card').classList.remove('hidden');
             document.getElementById('track-order-id').textContent = data.order_number;
             document.getElementById('track-storefront').textContent = data.storefront;
@@ -2087,6 +2153,10 @@ function updateCartUI() {
             });
 
             const status = data.status === 'Ready for Driver' ? 'Shipped' : (data.status || 'Processing');
+            const progress = { Processing: 0, Shipped: 100 / 3, 'Out for Delivery': 200 / 3, Delivered: 100 };
+            const fill = document.getElementById('tracking-progress-fill');
+            if (fill) fill.style.width = `${progress[status] ?? 0}%`;
+            document.getElementById('track-status-text').textContent = status;
 
             // Milestone 1: Processing (active for all placed orders)
             const dotProc = document.getElementById('step-processing-dot');
@@ -2125,6 +2195,13 @@ function updateCartUI() {
             }
         }
 
+        function openTrackingReceipt() {
+            if (!selectedTrackingData) return;
+            receiptRequest++;
+            trackedOrderCache = selectedTrackingData;
+            openReceiptModal();
+        }
+
         function openReceiptModal() {
             if (!trackedOrderCache) return;
             const branch = activeStorefronts.find(s => s.name === trackedOrderCache.storefront);
@@ -2158,31 +2235,14 @@ function updateCartUI() {
                 itemsListEl.textContent = cleanItemsStr;
             }
 
-            // Calculate Gross Subtotal
-            let grossSubtotal = 0;
-            if (cleanItemsStr) {
-                const itemsArr = cleanItemsStr.split(/,\s*(?=\d+\s*x)/i);
-                itemsArr.forEach(rawItem => {
-                    const countMatch = rawItem.match(/^(\d+)\s*x\s*(.*)$/i);
-                    const qty = countMatch ? parseInt(countMatch[1], 10) : 1;
-                    const rawTitle = countMatch ? countMatch[2].trim() : rawItem.trim();
-                    const titleStr = rawTitle.replace(/\s*\[Coupon:[^\]]+\]/gi, '').trim();
-                    const matchedListing = allListings.find(l =>
-                        (l.sku && titleStr.toLowerCase().includes(l.sku.toLowerCase())) ||
-                        (l.title && titleStr.toLowerCase().includes(l.title.toLowerCase()))
-                    );
-                    const unitPrice = matchedListing ? parseFloat(matchedListing.price) : 24.99;
-                    grossSubtotal += unitPrice * qty;
-                });
-            }
-
-            if (grossSubtotal === 0 && trackedOrderCache.subtotal) {
-                grossSubtotal = parseFloat(trackedOrderCache.subtotal) || 0;
-            }
-
-            const netSubtotal = Math.max(0, grossSubtotal - discountVal);
-            const taxVal = netSubtotal * 0.0825;
-            const totalVal = netSubtotal + taxVal;
+            // Historical receipt values come from the stored transaction, never the catalog.
+            const finance = OrderFinance.read(trackedOrderCache);
+            const grossSubtotal = finance.subtotal;
+            const taxVal = finance.tax;
+            const totalVal = finance.total;
+            discountVal = finance.discount;
+            couponCode = finance.coupon;
+            const formatAmount = OrderFinance.money;
 
             const receiptSubtotalEl = document.getElementById('receipt-subtotal');
             const receiptTaxEl = document.getElementById('receipt-tax');
@@ -2192,18 +2252,18 @@ function updateCartUI() {
             const discountEl = document.getElementById('receipt-discount');
 
             if (discountRow) {
-                if (discountVal > 0) {
+                if (discountVal === null || discountVal > 0) {
                     discountRow.classList.remove('hidden');
-                    if (discountLabel) discountLabel.textContent = `Discount (${sanitizeHtml(couponCode)})`;
-                    if (discountEl) discountEl.textContent = `-${discountVal.toFixed(2)}`;
+                    if (discountLabel) discountLabel.textContent = couponCode ? `Discount (${couponCode})` : 'Discount';
+                    if (discountEl) discountEl.textContent = discountVal === null ? 'Unavailable' : '-' + formatAmount(discountVal);
                 } else {
                     discountRow.classList.add('hidden');
                 }
             }
 
-            if (receiptSubtotalEl) receiptSubtotalEl.textContent = `${grossSubtotal.toFixed(2)}`;
-            if (receiptTaxEl) receiptTaxEl.textContent = `${taxVal.toFixed(2)}`;
-            if (receiptTotalEl) receiptTotalEl.textContent = `${totalVal.toFixed(2)}`;
+            if (receiptSubtotalEl) receiptSubtotalEl.textContent = formatAmount(grossSubtotal);
+            if (receiptTaxEl) receiptTaxEl.textContent = formatAmount(taxVal);
+            if (receiptTotalEl) receiptTotalEl.textContent = formatAmount(totalVal);
 
             document.getElementById('receipt-modal').classList.remove('hidden');
         }
@@ -2220,14 +2280,28 @@ function updateCartUI() {
             authForm.addEventListener('submit', handleBuiltInAuthSubmit);
         }
 
-        document.getElementById('logout-btn').addEventListener('click', async () => {
-            const { client } = await import('./supaBase.js');
-            await client.auth.signOut();
+        function clearCustomerSession() {
             currentUser = null;
-            updateNavAuthUI();
+            selectedTrackingOrder = null;
+            selectedTrackingData = null;
+            trackedOrderCache = null;
+            ++trackingRequest; ++historyRequest; ++receiptRequest; ++couponValidationVersion;
+            document.getElementById('tracking-card').classList.add('hidden');
+            closeReceiptModal(); closeConfirmationModal();
             cart = [];
+            appliedCoupon = null;
+            cartSyncNotices.clear();
+            saveCartToStorage();
+            updateNavAuthUI();
             updateCartUI();
             switchTab('catalog');
+        }
+        document.getElementById('logout-btn').addEventListener('click', async () => {
+            if (checkoutInProgress) return;
+            const { client } = await import('./supaBase.js');
+            const { error } = await client.auth.signOut();
+            if (error) { showToast('Unable to sign out', 'error', error.message); return; }
+            clearCustomerSession();
         });
 
         checkSession();

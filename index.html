@@ -70,6 +70,7 @@
     </script>
     <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
     <style>
+        body.cart-drawer-open #support-chat-root { display: none !important; }
         h1, .type-display { font-size: 2.25rem; line-height: 1.15; letter-spacing: -0.025em; text-wrap: balance; }
         h2, .type-section { font-size: 1.75rem; line-height: 1.25; letter-spacing: -0.02em; text-wrap: balance; }
         h3, .type-title { font-size: 1.25rem; line-height: 1.35; letter-spacing: -0.015em; text-wrap: balance; }
@@ -381,7 +382,7 @@
                         </div>
                         <p id="track-storefront" class="text-sm font-medium text-slate-600 dark:text-slate-400 mt-1">Downtown Auto Storefront</p>
                     </div>
-                    <button onclick="openReceiptModal()" class="inline-flex items-center gap-2 px-4 py-2 border border-slate-300 dark:border-slate-700 text-xs font-bold text-slate-800 dark:text-slate-200 rounded-xl hover:border-amber-500 hover:text-amber-600 dark:hover:text-amber-400 hover:bg-amber-50 dark:hover:bg-amber-950/30 transition-all focus:outline-none focus:ring-2 focus:ring-amber-500">
+                    <button onclick="openTrackingReceipt()" class="inline-flex items-center gap-2 px-4 py-2 border border-slate-300 dark:border-slate-700 text-xs font-bold text-slate-800 dark:text-slate-200 rounded-xl hover:border-amber-500 hover:text-amber-600 dark:hover:text-amber-400 hover:bg-amber-50 dark:hover:bg-amber-950/30 transition-all focus:outline-none focus:ring-2 focus:ring-amber-500">
                         <svg class="w-4 h-4 text-amber-500" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
                             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M17 17h2a2 2 0 002-2v-4a2 2 0 00-2-2H5a2 2 0 00-2 2v4a2 2 0 002 2h2m2 4h6a2 2 0 002-2v-4a2 2 0 00-2-2H9a2 2 0 00-2 2v4a2 2 0 002 2zm8-12V5a2 2 0 00-2-2H9a2 2 0 00-2 2v4h10z"/>
                         </svg>
@@ -391,9 +392,14 @@
 
                 <!-- Visual Timeline Stepper (Aligned with Processing, Shipped, Out for Delivery, Delivered) -->
                 <div class="space-y-4">
-                    <h4 class="text-xs font-bold text-slate-700 dark:text-slate-300">Fulfillment Timeline</h4>
-                    <div class="relative flex items-center justify-between w-full pt-2">
-                        <div class="absolute left-6 right-6 top-6 h-1 bg-slate-200 dark:bg-slate-800 -z-0"></div>
+                    <div class="flex items-center justify-between gap-2">
+                        <h4 class="text-xs font-bold text-slate-700 dark:text-slate-300">Fulfillment Timeline</h4>
+                        <span id="tracking-sync-indicator" class="text-xs text-slate-500 dark:text-slate-400">Auto-refresh</span>
+                    </div>
+                    <div class="relative grid grid-cols-4 items-start w-full pt-2">
+                        <div class="absolute left-[12.5%] right-[12.5%] top-[26px] h-1 bg-slate-200 dark:bg-slate-800 rounded-full overflow-hidden" aria-hidden="true">
+                            <div id="tracking-progress-fill" class="h-full bg-amber-500 rounded-full transition-all duration-300 motion-reduce:transition-none" style="width: 0%"></div>
+                        </div>
                         
                         <!-- Step 1: Processing -->
                         <div class="relative z-10 flex flex-col items-center text-center">
@@ -648,6 +654,7 @@
                         <span>Items saved in local storage. <button type="button" onclick="openBuiltInAuth('signin')" class="underline font-bold text-red-700 dark:text-red-300 hover:text-red-900 dark:hover:text-white focus:outline-none">Sign in</button> to confirm delivery address and reserve inventory.</span>
                     </div>
                 </div>
+                <p id="cart-sync-notice" role="status" class="hidden text-xs font-medium text-amber-700 dark:text-amber-300 bg-amber-500/10 border border-amber-500/30 rounded-lg p-3"></p>
                 <button id="order-btn" onclick="handleCheckoutClick()" class="w-full py-3.5 bg-amber-500 hover:bg-amber-400 active:bg-amber-600 text-slate-950 rounded-xl text-sm font-bold shadow-md hover:shadow-lg transition-all focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-amber-500 disabled:opacity-40 disabled:cursor-not-allowed">
                     Proceed to Checkout &bull; Place Delivery Order
                 </button>
@@ -753,7 +760,8 @@
     </footer>
 
     <!-- ================= CLIENT SCRIPTS ================= -->
-    <script src="js/index.js?v=2.0.2"></script>
+    <script src="js/order-finance.js?v=1"></script>
+    <script src="js/index.js?v=2.0.5-demo-fixes"></script>
     <script src="js/branch-switcher.js?v=2.0.1" defer></script>
 
     <!-- ================= AI SUPPORT CHAT ================= -->

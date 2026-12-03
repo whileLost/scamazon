@@ -594,7 +594,7 @@ function toggleDarkMode()
 
             if (shouldOpen) {
                 drawer.classList.remove('pointer-events-none');
-                
+
                 requestAnimationFrame(() => {
                     backdrop.classList.remove('opacity-0', 'pointer-events-none');
                     backdrop.classList.add('opacity-100', 'pointer-events-auto');
@@ -658,7 +658,7 @@ function toggleDarkMode()
                 }
 
                 const { data: { session } } = await client.auth.getSession();
-                
+
                 if (session && session.user) {
                     const { data: userRecord } = await client
                         .from('users')
@@ -798,7 +798,11 @@ function toggleDarkMode()
 
         async function fetchListings() {
             const { client } = await import('./supaBase.js');
-            const { data } = await client.from('listings').select('*');
+           const { data } = await client
+                .from('listings')
+                .select('*')
+                .order('created_at', { ascending: false })
+                .order('id', { ascending: true });
             allListings = data || [];
             const badge = document.getElementById('badge-listings');
             if (badge) badge.textContent = allListings.length;
@@ -807,9 +811,25 @@ function toggleDarkMode()
         function populateStorefrontDropdown() {
             const select = document.getElementById('catalog-storefront');
             if (!select) return;
-            select.innerHTML = `<option value="">All Storefronts</option>` + 
-                activeStorefronts.map(s => `<option value="${sanitizeHtml(s.name)}">${sanitizeHtml(s.name)}</option>`).join('');
-            select.value = "";
+
+            const previous = select.value;
+
+            const sortedStorefronts = [...activeStorefronts].sort(
+                (a, b) => String(a.name).localeCompare(
+                    String(b.name),
+                    undefined,
+                    { sensitivity: 'base' }
+                )
+            );
+
+            select.innerHTML = '<option value="">All Storefronts</option>' +
+                sortedStorefronts.map(s =>
+                    `<option value="${sanitizeHtml(s.name)}">${sanitizeHtml(s.name)}</option>`
+                ).join('');
+
+            select.value = [...select.options].some(
+                option => option.value === previous
+            ) ? previous : '';
         }
 
         function renderCatalog() {
@@ -863,7 +883,7 @@ function toggleDarkMode()
                 const isOutOfStock = stock <= 0;
                 const isLowStock = stock > 0 && stock <= 5;
                 const priceNum = parseFloat(item.price) || 0;
-                
+
                 const img = item.image_url 
                     ? `<div class="w-full h-48 flex items-center justify-center p-3 mb-3 overflow-hidden">
                         <img src="${sanitizeHtml(item.image_url)}" alt="${sanitizeHtml(item.title)}" loading="lazy" referrerpolicy="no-referrer" class="max-h-full max-w-full object-contain transition-transform duration-300 group-hover:scale-105">
@@ -884,7 +904,7 @@ function toggleDarkMode()
                     <article class="bg-white dark:bg-slate-900 p-4 sm:p-5 rounded-2xl border border-slate-200/80 dark:border-slate-800 shadow-sm flex flex-col justify-between hover:shadow-xl hover:border-amber-300 dark:hover:border-amber-700/60 transition-all duration-200 group">
                         <div>
                             ${img}
-                            
+
                             <!-- Badges -->
                             <div class="flex items-center justify-between gap-2 mb-2">
                                 <span class="text-xs font-semibold bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 px-2 py-0.5 rounded-md border border-slate-200 dark:border-slate-700 truncate max-w-[140px]">
@@ -1167,8 +1187,22 @@ function updateCartUI() {
                 } else {
                     appliedCoupon = null;
                     if (discountRow) discountRow.classList.add('hidden');
+
+                    const input = document.getElementById('cart-coupon-input');
+                    const feedback = document.getElementById('coupon-feedback');
+
+                    if (input) input.value = '';
+
+                    if (feedback) {
+                        feedback.textContent =
+                            'Coupon removed because there are no eligible items remaining.';
+                        feedback.className =
+                            'text-xs text-slate-500 dark:text-slate-400 mt-1';
+                    }
+
                     syncCouponUI();
-                }
+            }
+
             } else {
                 if (discountRow) discountRow.classList.add('hidden');
             }
@@ -1212,13 +1246,8 @@ function updateCartUI() {
 
             const code = input.value.trim().toUpperCase();
 
-            feedback.classList.remove(
-                'hidden',
-                'text-rose-600',
-                'text-emerald-600',
-                'dark:text-rose-400',
-                'dark:text-emerald-400'
-            );
+            feedback.textContent = '';
+            feedback.className = 'text-xs mt-1';
 
             if (!code) {
                 removeCartCoupon();
@@ -1900,7 +1929,7 @@ function updateCartUI() {
 
             listContainer.innerHTML = storedOrders.map(order => {
                 const displayStatus = order.status === 'Ready for Driver' ? 'Shipped' : (order.status || 'Processing');
-                
+
                 let statusBadge = `
                     <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-amber-500/10 text-amber-700 dark:text-amber-300 border border-amber-500/30">
                         <span class="w-1.5 h-1.5 rounded-full bg-amber-500"></span>
@@ -2185,7 +2214,7 @@ function updateCartUI() {
 
         document.getElementById('catalog-storefront').addEventListener('change', renderCatalog);
         document.getElementById('catalog-search').addEventListener('input', renderCatalog);
-        
+
         const authForm = document.getElementById('builtin-auth-form');
         if (authForm) {
             authForm.addEventListener('submit', handleBuiltInAuthSubmit);

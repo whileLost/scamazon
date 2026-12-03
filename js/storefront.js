@@ -10,6 +10,7 @@ window.addEventListener('unhandledrejection', (event) => {
 
             const inventoryScanner = window.createInventoryScanner();
             let onConfirmDelete = null;
+        let listingEditSnapshot = null;
             let pendingWorker = null;
 
         function sanitizeHtml(str) {
@@ -39,12 +40,14 @@ window.addEventListener('unhandledrejection', (event) => {
             document.getElementById('delete-modal-title').textContent = title;
             document.getElementById('delete-modal-message').textContent = msg;
             onConfirmDelete = fn;
+            document.getElementById('delete-modal-confirm-btn').textContent = title.startsWith('Delete') ? 'Delete' : 'Confirm';
             showModal('delete-modal');
         }
 
         document.getElementById('delete-modal-confirm-btn').addEventListener('click', async () => {
             if (!onConfirmDelete) return;
             const btn = document.getElementById('delete-modal-confirm-btn');
+            if (btn.disabled) return;
             btn.disabled = true;
             btn.textContent = '...';
             try {
@@ -113,6 +116,9 @@ window.addEventListener('unhandledrejection', (event) => {
             }
         }
 
+        let portalSync = null;
+        let orderWrites = 0;
+
         async function init() {
             const { client } = await import('./supaBase.js');
 
@@ -129,7 +135,7 @@ window.addEventListener('unhandledrejection', (event) => {
                     .eq('email', session.user.email)
                     .maybeSingle();
 
-                if (userErr || !user || user.role !== 'storefront_owner') {
+                if (userErr || !user || user.role !== 'storefront_owner' || user.status !== 'Active') {
                     await client.auth.signOut();
                     window.location.replace('./');
                     return;
@@ -158,30 +164,56 @@ window.addEventListener('unhandledrejection', (event) => {
                 const sfNameEl = document.getElementById('coupon-storefront-name');
                 if (sfNameEl) sfNameEl.textContent = branchStorefront;
 
-                await loadAll();
+                try { await loadAll(); }
+                catch (err) { console.warn('Initial dashboard load failed:', err); }
+                const { startLiveSync } = await import('./live-sync.js');
+                portalSync = startLiveSync({
+                    client, name: 'storefront', tables: ['listings', 'users', 'orders', 'storefronts', 'coupons'],
+                    refresh: async () => {
+                        const { data: user, error } = await client.from('users').select('role, storefront, status').eq('email', session.user.email).maybeSingle();
+                        if (error) throw error;
+                        if (!user || user.role !== 'storefront_owner' || user.status !== 'Active' || user.storefront !== branchStorefront) {
+                            portalSync.stop();
+                            inventoryScanner.leave();
+                            window.location.replace('./');
+                            return;
+                        }
+                        if (!orderWrites) {
+                            await loadAll(true);
+                            const couponPane = document.getElementById('pane-coupons');
+                            if (couponPane && !couponPane.hidden) await loadCoupons(true);
+                        }
+                    }
+                });
             } catch (err) {
                 window.location.replace('./');
             }
         }
 
-        async function loadAll() {
+        async function loadAll(silent = false) {
             const { client } = await import('./supaBase.js');
             if (!branchStorefront) return;
 
             const [listRes, workRes, ordRes] = await Promise.all([
-                client.from('listings').select('*').eq('storefront', branchStorefront).order('created_at', { ascending: false }),
-                client.from('users').select('*').eq('role', 'worker').eq('storefront', branchStorefront).order('created_at', { ascending: false }),
-                client.from('orders').select('*').eq('storefront', branchStorefront).order('created_at', { ascending: false })
+                client.from('listings').select('*').eq('storefront', branchStorefront).order('created_at', { ascending: false }).order('id', { ascending: true }),
+                client.from('users').select('*').eq('role', 'worker').eq('storefront', branchStorefront).order('created_at', { ascending: false }).order('id', { ascending: true }),
+                client.from('orders').select('*').eq('storefront', branchStorefront).order('created_at', { ascending: false }).order('id', { ascending: true })
             ]);
 
-            state.listings = listRes.data || [];
-            state.workers = workRes.data || [];
-            state.orders = ordRes.data || [];
+            const responses = { listings: listRes, workers: workRes, orders: ordRes };
+            for (const response of Object.values(responses)) if (response.error) throw response.error;
+            if (silent && orderWrites) return;
+            const changed = {};
+            for (const [key, response] of Object.entries(responses)) {
+                const next = response.data || [];
+                changed[key] = JSON.stringify(state[key]) !== JSON.stringify(next);
+                if (!silent || changed[key]) state[key] = next;
+            }
 
-            renderListings();
-            renderWorkers();
-            renderOrders();
-            renderSales();
+            if (!silent || changed.listings) renderListings();
+            if (!silent || changed.workers) renderWorkers();
+            if (!silent || changed.orders) renderOrders();
+            if (!silent || changed.listings || changed.orders) renderSales();
 
             try {
                 const { data: cData } = await client.from('coupons').select('id').eq('storefront', branchStorefront);
@@ -198,34 +230,11 @@ window.addEventListener('unhandledrejection', (event) => {
 
         function renderSales() {
             const tbody = document.getElementById('sales-storefronts-tbody');
-            let branchRev = 0;
-            let branchUnits = 0;
-
-            state.orders.forEach(o => {
-                if (typeof o.items === 'string') {
-                    const countMatch = o.items.match(/(\d+)\s*x/i);
-                    const count = countMatch ? parseInt(countMatch[1], 10) : 1;
-                    branchUnits += count;
-
-                    const matchedItem = state.listings.find(l => 
-                        (l.sku && o.items.includes(l.sku)) || 
-                        (l.title && o.items.toLowerCase().includes(l.title.toLowerCase()))
-                    );
-
-                    if (matchedItem) {
-                        branchRev += (parseFloat(matchedItem.price) || 0) * count;
-                    }
-                    const cMatch = o.items.match(/\[Coupon:\s*([^\]]+?)\s*\(-?\$?([\d\.]+)\)\]/i);
-                    if (cMatch) {
-                        branchRev = Math.max(0, branchRev - (parseFloat(cMatch[2]) || 0));
-                    }
-                }
-            });
-
-            document.getElementById('stat-sales-rev').textContent = `$${branchRev.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+            const totals = OrderFinance.summarize(state.orders);
+            document.getElementById('stat-sales-rev').textContent = OrderFinance.revenueLabel(totals);
             document.getElementById('stat-sales-orders').textContent = state.orders.length;
             const statUnits = document.getElementById('stat-sales-units');
-            if (statUnits) statUnits.textContent = branchUnits;
+            if (statUnits) statUnits.textContent = OrderFinance.unitsLabel(totals);
 
             if (!state.orders.length) {
                 tbody.innerHTML = '<tr><td colspan="4" class="p-6 text-center text-slate-500 dark:text-slate-400">No sales records available for this storefront.</td></tr>';
@@ -236,8 +245,8 @@ window.addEventListener('unhandledrejection', (event) => {
                 <tr class="hover:bg-slate-50 dark:hover:bg-slate-800/50 transition-colors">
                     <td class="py-3 px-4 font-medium text-slate-900 dark:text-white">${sanitizeHtml(branchStorefront)}</td>
                     <td class="py-3 px-4 text-xs text-slate-600 dark:text-slate-400">${state.orders.length}</td>
-                    <td class="py-3 px-4 text-xs text-slate-600 dark:text-slate-400">${branchUnits}</td>
-                    <td class="py-3 px-4 text-right font-semibold text-slate-900 dark:text-white">$${branchRev.toFixed(2)}</td>
+                    <td class="py-3 px-4 text-xs text-slate-600 dark:text-slate-400">${OrderFinance.unitsLabel(totals)}</td>
+                    <td class="py-3 px-4 text-right font-semibold text-slate-900 dark:text-white">${OrderFinance.revenueLabel(totals)}</td>
                 </tr>
             `;
         }
@@ -295,14 +304,26 @@ window.addEventListener('unhandledrejection', (event) => {
             }).join('');
         }
 
+        function openNewListing() {
+            listingEditSnapshot = null;
+            document.getElementById('listing-form').reset();
+            document.getElementById('modal-storefront-display').value = branchStorefront || '';
+            document.getElementById('modal-item-id').value = '';
+            document.getElementById('modal-title').textContent = 'Add Listing';
+            document.getElementById('listingError').classList.add('hidden');
+            showModal('listing-modal');
+        }
+
         function editListing(id) {
             const item = state.listings.find(x => x.id === id);
             if (!item) return;
+            listingEditSnapshot = { ...item };
+            document.getElementById('listingError').classList.add('hidden');
             document.getElementById('modal-title').textContent = 'Edit Listing';
             document.getElementById('modal-item-id').value = item.id;
             document.getElementById('modal-title-input').value = item.title || '';
             document.getElementById('modal-sku').value = item.sku || '';
-            document.getElementById('modal-price').value = item.price || '';
+            document.getElementById('modal-price').value = item.price ?? '';
             document.getElementById('modal-stock').value = item.stock || 0;
             document.getElementById('modal-image').value = item.image_url || '';
             showModal('listing-modal');
@@ -311,8 +332,9 @@ window.addEventListener('unhandledrejection', (event) => {
         function removeListing(id) {
             askDelete('Delete Listing', `Delete this listing? It won't come back.`, async () => {
                 const { client } = await import('./supaBase.js');
-                const { error } = await client.from('listings').delete().eq('id', id).eq('storefront', branchStorefront);
+                const { data, error } = await client.from('listings').delete().eq('id', id).eq('storefront', branchStorefront).select('id').maybeSingle();
                 if (error) throw error;
+                if (!data) throw new Error('Record is no longer available or you do not have permission.');
                 state.listings = state.listings.filter(x => x.id !== id);
                 renderListings();
             });
@@ -322,6 +344,7 @@ window.addEventListener('unhandledrejection', (event) => {
             e.preventDefault();
             const { client } = await import('./supaBase.js');
             const btn = document.getElementById('modal-submit-btn');
+            if (btn.disabled) return;
             const err = document.getElementById('listingError');
             btn.disabled = true;
 
@@ -336,18 +359,39 @@ window.addEventListener('unhandledrejection', (event) => {
             };
 
             try {
-                const query = id 
-                    ? client.from('listings').update(payload).eq('id', id).eq('storefront', branchStorefront) 
-                    : client.from('listings').insert([payload]);
-                const { error } = await query;
-                if (error) throw error;
+                if (!payload.title || !payload.sku || !payload.storefront || !Number.isFinite(payload.price) || payload.price < 0 || !Number.isInteger(payload.stock) || payload.stock < 0) {
+                    throw new Error('Enter a valid title, SKU, storefront, nonnegative price and whole stock quantity.');
+                }
+                if (id) {
+                    const original = listingEditSnapshot;
+                    if (!original || original.id !== id) throw new Error('Reopen the listing before saving.');
+                    const changes = {};
+                    for (const [key, value] of Object.entries(payload)) {
+                        const old = ['price', 'stock'].includes(key) ? Number(original[key]) : (original[key] ?? null);
+                        if (old !== value) changes[key] = value;
+                    }
+                    if (Object.keys(changes).length) {
+                        let query = client.from('listings').update(changes).eq('id', id).eq('storefront', branchStorefront);
+                        // Only compare fields that this user is actually changing.
+                        for (const key of Object.keys(changes)) {
+                            query = original[key] == null ? query.is(key, null) : query.eq(key, original[key]);
+                        }
+                        const { data, error } = await query.select('id').maybeSingle();
+                        if (error) throw error;
+                        if (!data) throw new Error('This listing changed while you were editing. Close and reopen it to review the latest values.');
+                    }
+                } else {
+                    const { data, error } = await client.from('listings').insert([payload]).select('id').single();
+                    if (error) throw error;
+                    if (!data) throw new Error('Listing was not created.');
+                }
 
                 hideModal('listing-modal');
                 document.getElementById('listing-form').reset();
                 document.getElementById('modal-item-id').value = '';
 
                 const { data: refreshed } = await client.from('listings').select('*').eq('storefront', branchStorefront).order('created_at', { ascending: false });
-                state.listings = refreshed || [];
+                if (refreshed) state.listings = refreshed;
                 renderListings();
             } catch (e) {
                 err.textContent = e.code === '23505' ? 'That SKU already exists in the system.' : e.message;
@@ -382,7 +426,7 @@ window.addEventListener('unhandledrejection', (event) => {
                                 <span class="px-2 py-0.5 ${w.status === 'Active' ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-800' : 'bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-400 border border-rose-200 dark:border-rose-800'} text-xs font-medium rounded-md">${sanitizeHtml(w.status)}</span>
                             </td>
                             <td class="py-3 px-4 text-right space-x-2">
-                                <button onclick="removeWorker('${sanitizeHtml(w.id)}')" class="text-xs font-medium text-rose-600 dark:text-rose-400 hover:text-rose-800 dark:hover:text-rose-300 transition">Revoke Access</button>
+                                <button onclick="removeWorker('${sanitizeHtml(w.id)}')" class="text-xs font-medium text-rose-600 dark:text-rose-400 hover:text-rose-800 dark:hover:text-rose-300 transition">${w.status === 'Active' ? 'Revoke Access' : 'Reactivate'}</button>
                             </td>
                         </tr>
                     `;
@@ -393,11 +437,16 @@ window.addEventListener('unhandledrejection', (event) => {
         }
 
         function removeWorker(id) {
-            askDelete('Revoke Access', `Remove this worker's access from ${branchStorefront}?`, async () => {
+            const worker = state.workers.find(w => w.id === id);
+            if (!worker) return;
+            const status = worker.status === 'Active' ? 'Suspended' : 'Active';
+            const action = status === 'Suspended' ? 'Revoke Access' : 'Reactivate Worker';
+            askDelete(action, `${action} for ${worker.email}? The account will be retained.`, async () => {
                 const { client } = await import('./supaBase.js');
-                const { error } = await client.from('users').delete().eq('id', id).eq('storefront', branchStorefront);
+                const { data, error } = await client.from('users').update({ status }).eq('id', id).eq('role', 'worker').eq('storefront', branchStorefront).eq('status', worker.status).select('*').maybeSingle();
                 if (error) throw error;
-                state.workers = state.workers.filter(x => x.id !== id);
+                if (!data) throw new Error('Worker changed or access was denied. Refresh and try again.');
+                state.workers = state.workers.map(w => w.id === id ? data : w);
                 renderWorkers();
             });
         }
@@ -421,37 +470,39 @@ window.addEventListener('unhandledrejection', (event) => {
         });
 
         document.getElementById('confirm-email-form').addEventListener('submit', async (e) => {
-            const { client } = await import('./supaBase.js');
             e.preventDefault();
-            if (!pendingWorker) return;
-            const input = document.getElementById('confirm-email-input').value.trim();
-
-            if (input.toLowerCase() !== pendingWorker.payload.email.toLowerCase()) {
-                console.error('Email verification did not match.');
+            const form = e.currentTarget;
+            const btn = form.querySelector('button[type="submit"]');
+            const err = document.getElementById('confirm-email-error');
+            if (!pendingWorker || btn.disabled) return;
+            const payload = { ...pendingWorker.payload };
+            err.classList.add('hidden');
+            if (document.getElementById('confirm-email-input').value.trim().toLowerCase() !== payload.email.toLowerCase()) {
+                err.textContent = 'Email confirmation does not match.';
+                err.classList.remove('hidden');
                 return;
             }
-
+            btn.disabled = true;
             try {
-                const { data: user } = await client.from('users').select('id, name').eq('email', pendingWorker.payload.email).maybeSingle();
-                if (user) {
-                    await client.from('users').update({
-                        name: pendingWorker.payload.name || user.name,
-                        storefront: pendingWorker.payload.storefront,
-                        status: pendingWorker.payload.status,
-                        role: 'worker'
-                    }).eq('id', user.id);
-                } else {
-                    console.error('No account found for', pendingWorker.payload.email);
-                }
-
+                const { client } = await import('./supaBase.js');
+                const { data: user, error: lookupError } = await client.from('users').select('id, name, role').eq('email', payload.email).maybeSingle();
+                if (lookupError) throw lookupError;
+                if (!user || !['customer', 'worker'].includes(user.role)) throw new Error('No eligible account found. The worker must register first.');
+                const { data, error } = await client.from('users').update({
+                    name: payload.name || user.name, storefront: payload.storefront,
+                    status: payload.status, role: 'worker'
+                }).eq('id', user.id).eq('role', user.role).select('*').maybeSingle();
+                if (error) throw error;
+                if (!data) throw new Error('Worker access was not saved. Check your permissions.');
                 hideModal('confirm-email-modal');
                 pendingWorker = null;
                 const { data: refreshed } = await client.from('users').select('*').eq('role', 'worker').eq('storefront', branchStorefront).order('created_at', { ascending: false });
-                state.workers = refreshed || [];
+                if (refreshed) state.workers = refreshed;
                 renderWorkers();
             } catch (ex) {
-                console.error("Worker save error:", ex);
-            }
+                err.textContent = ex.message || 'Unable to save worker.';
+                err.classList.remove('hidden');
+            } finally { btn.disabled = false; }
         });
 
         /* --- ORDERS --- */
@@ -516,34 +567,24 @@ window.addEventListener('unhandledrejection', (event) => {
             const { client } = await import('./supaBase.js');
             const order = state.orders.find(o => o.id === orderId);
             if (!order) return;
-
             const dbStatus = newStatus === 'Shipped' ? 'Ready for Driver' : newStatus;
-
+            orderWrites++;
             try {
-                const { error } = await client
-                    .from('orders')
-                    .update({ status: dbStatus })
-                    .eq('id', orderId);
-
-                if (error) {
-                    if (error.code === '23514' && newStatus === 'Delivered') {
-                        const { error: fallbackErr } = await client
-                            .from('orders')
-                            .update({ status: 'Out for Delivery' })
-                            .eq('id', orderId);
-                        if (fallbackErr) throw fallbackErr;
-                    } else {
-                        throw error;
-                    }
-                }
-
-                order.status = (newStatus === 'Shipped') ? 'Ready for Driver' : newStatus;
+                const { data, error } = await client.from('orders')
+                    .update({ status: dbStatus }).eq('id', orderId)
+                    .select('id, status').single();
+                if (error) throw error;
+                const current = state.orders.find(o => o.id === orderId);
+                if (current) current.status = data.status;
                 renderOrders();
                 renderSales();
             } catch (err) {
                 console.error('Failed to update order status:', err);
                 showToast('Could not update order status: ' + (err.message || 'Unknown error'), 'error');
                 renderOrders();
+            } finally {
+                orderWrites--;
+                if (portalSync) portalSync.refresh();
             }
         }
         window.updateOrderStatus = updateOrderStatus;
@@ -571,76 +612,29 @@ window.addEventListener('unhandledrejection', (event) => {
                      'bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-400 border-amber-200 dark:border-amber-800');
             }
 
+            const finance = OrderFinance.read(order);
             const tbody = document.getElementById('receipt-items-tbody');
-            let subtotal = 0;
-            let itemRows = '';
-            let discount = 0;
-            let couponCode = '';
-
-            const rawItemsStr = (order.items && typeof order.items === 'string') ? order.items : '';
-            const couponMatch = rawItemsStr.match(/\[Coupon:\s*([^\]]+?)\s*\(-?\$?([\d\.]+)\)\]/i);
-            if (couponMatch) {
-                couponCode = couponMatch[1].trim();
-                discount = parseFloat(couponMatch[2]) || 0;
-            }
-
-            const cleanItemsStr = rawItemsStr.replace(/\s*\[Coupon:[^\]]+\]/gi, '').trim();
-
-            if (cleanItemsStr) {
-                const itemsArr = cleanItemsStr.split(/,\s*(?=\d+\s*x)/i);
-
-                itemsArr.forEach(rawItem => {
-                    const countMatch = rawItem.match(/^(\d+)\s*x\s*(.*)$/i);
-                    const qty = countMatch ? parseInt(countMatch[1], 10) : 1;
-                    const rawTitle = countMatch ? countMatch[2].trim() : rawItem.trim();
-                    const titleStr = rawTitle.replace(/\s*\[Coupon:[^\]]+\]/gi, '').trim();
-
-                    const matchedListing = state.listings.find(l => 
-                        (l.sku && titleStr.toLowerCase().includes(l.sku.toLowerCase())) || 
-                        (l.title && titleStr.toLowerCase().includes(l.title.toLowerCase()))
-                    );
-
-                    const unitPrice = matchedListing ? parseFloat(matchedListing.price) : 24.99;
-                    const lineTotal = unitPrice * qty;
-                    subtotal += lineTotal;
-
-                    itemRows += `
-                        <tr class="hover:bg-slate-50/50 dark:hover:bg-slate-800/30">
-                            <td class="py-2.5 px-3 text-slate-800 dark:text-slate-200 font-sans font-medium">${sanitizeHtml(titleStr)}</td>
-                            <td class="py-2.5 px-3 text-center text-slate-600 dark:text-slate-400">${qty}</td>
-                            <td class="py-2.5 px-3 text-right text-slate-600 dark:text-slate-400">${unitPrice.toFixed(2)}</td>
-                            <td class="py-2.5 px-3 text-right font-semibold text-slate-900 dark:text-white">${lineTotal.toFixed(2)}</td>
-                        </tr>
-                    `;
-                });
-            }
-
-            if (!itemRows) {
-                itemRows = `<tr><td colspan="4" class="p-3 text-center text-slate-400 dark:text-slate-500">No item details recorded.</td></tr>`;
-            }
-            tbody.innerHTML = itemRows;
-
-            const netSubtotal = Math.max(0, subtotal - discount);
-            const tax = netSubtotal * 0.0825;
-            const total = netSubtotal + tax;
-
+            tbody.innerHTML = finance.items.map(item => {
+                // A one-line order can derive its historical line price from the stored subtotal.
+                // Multi-line legacy orders have no stored item prices; do not guess them.
+                const line = finance.items.length === 1 && item.quantity > 0 ? finance.subtotal : null;
+                const unit = line === null ? null : line / item.quantity;
+                return `<tr class="hover:bg-slate-50/50 dark:hover:bg-slate-800/30">
+                    <td class="py-2.5 px-3 text-slate-800 dark:text-slate-200 font-medium">${sanitizeHtml(item.title)}</td>
+                    <td class="py-2.5 px-3 text-center">${item.quantity ?? '—'}</td>
+                    <td class="py-2.5 px-3 text-right">${OrderFinance.money(unit)}</td>
+                    <td class="py-2.5 px-3 text-right font-semibold">${OrderFinance.money(line)}</td>
+                </tr>`;
+            }).join('') || '<tr><td colspan="4" class="p-3 text-center">No item details recorded.</td></tr>';
             const discountRow = document.getElementById('receipt-discount-row');
-            const discountLabel = document.getElementById('receipt-discount-label');
-            const discountEl = document.getElementById('receipt-discount');
-
             if (discountRow) {
-                if (discount > 0) {
-                    discountRow.classList.remove('hidden');
-                    if (discountLabel) discountLabel.textContent = `Discount (${sanitizeHtml(couponCode)})`;
-                    if (discountEl) discountEl.textContent = `-${discount.toFixed(2)}`;
-                } else {
-                    discountRow.classList.add('hidden');
-                }
+                discountRow.classList.toggle('hidden', finance.discount === 0);
+                document.getElementById('receipt-discount-label').textContent = finance.coupon ? `Discount (${finance.coupon})` : 'Discount';
+                document.getElementById('receipt-discount').textContent = finance.discount === null ? 'Unavailable' : '-' + OrderFinance.money(finance.discount);
             }
-
-            document.getElementById('receipt-subtotal').textContent = `${subtotal.toFixed(2)}`;
-            document.getElementById('receipt-tax').textContent = `${tax.toFixed(2)}`;
-            document.getElementById('receipt-total').textContent = `${total.toFixed(2)}`;
+            document.getElementById('receipt-subtotal').textContent = OrderFinance.money(finance.subtotal);
+            document.getElementById('receipt-tax').textContent = OrderFinance.money(finance.tax);
+            document.getElementById('receipt-total').textContent = OrderFinance.money(finance.total);
 
             showModal('receipt-modal');
         }
@@ -694,11 +688,11 @@ window.addEventListener('unhandledrejection', (event) => {
             };
         }
 
-        async function loadCoupons() {
+        async function loadCoupons(silent = false) {
             const list = document.getElementById('coupons-list');
             if (!list) return;
 
-            list.innerHTML = '<p class="text-xs text-slate-500 dark:text-slate-400">Loading coupons...</p>';
+            if (!silent) list.innerHTML = '<p class="text-xs text-slate-500 dark:text-slate-400">Loading coupons...</p>';
 
             try {
                 const { client } = await import('./supaBase.js');
@@ -709,6 +703,7 @@ window.addEventListener('unhandledrejection', (event) => {
                     .order('created_at', { ascending: false });
 
                 if (error) {
+                    if (silent) return;
                     if (error.code === 'PGRST205' || (error.message && error.message.includes('public.coupons'))) {
                         list.innerHTML = `<div class="p-4 bg-amber-500/10 border border-amber-500/30 rounded-xl text-xs text-amber-700 dark:text-amber-400">
                             <strong>Notice:</strong> The <code>coupons</code> database table has not been initialized yet in the Supabase schema. Please create the table in Supabase SQL Editor.
@@ -725,11 +720,12 @@ window.addEventListener('unhandledrejection', (event) => {
                 }
 
                 if (!data || data.length === 0) {
+                    delete list.dataset.syncMarkup;
                     list.innerHTML = '<p class="text-xs text-slate-500 dark:text-slate-400">No coupons found for this storefront.</p>';
                     return;
                 }
 
-                list.innerHTML = data.map(coupon => {
+                const markup = data.map(coupon => {
                     const discount = coupon.discount_type === 'percent'
                         ? `${Number(coupon.discount_value)}%`
                         : `${Number(coupon.discount_value).toFixed(2)}`;
@@ -767,7 +763,12 @@ window.addEventListener('unhandledrejection', (event) => {
                         </div>
                     `;
                 }).join('');
+                if (!silent || list.dataset.syncMarkup !== markup) {
+                    list.innerHTML = markup;
+                    list.dataset.syncMarkup = markup;
+                }
             } catch (err) {
+                if (silent) return;
                 list.innerHTML = `<p class="text-xs text-rose-600 dark:text-rose-400">Error loading coupons: ${sanitizeHtml(err.message)}</p>`;
             }
         }
@@ -779,11 +780,12 @@ window.addEventListener('unhandledrejection', (event) => {
                 'Delete this coupon? It cannot be undone.',
                 async () => {
                     const { client } = await import('./supaBase.js');
-                    const { error } = await client
+                    const { data, error } = await client
                         .from('coupons')
                         .delete()
                         .eq('id', id)
-                        .eq('storefront', branchStorefront);
+                        .eq('storefront', branchStorefront).select('id').maybeSingle();
+                    if (!error && !data) throw new Error('Coupon no longer available or access denied.');
 
                     if (error) {
                         showToast('Failed to delete coupon: ' + error.message, 'error');
@@ -800,11 +802,12 @@ window.addEventListener('unhandledrejection', (event) => {
         async function toggleCouponStatus(id, isActive) {
             try {
                 const { client } = await import('./supaBase.js');
-                const { error } = await client
+                const { data, error } = await client
                     .from('coupons')
                     .update({ is_active: !isActive })
                     .eq('id', id)
-                    .eq('storefront', branchStorefront);
+                    .eq('storefront', branchStorefront).select('id').maybeSingle();
+                    if (!error && !data) throw new Error('Coupon no longer available or access denied.');
 
                 if (error) throw error;
 

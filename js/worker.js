@@ -9,6 +9,7 @@ window.addEventListener('unhandledrejection', (event) => {
 
         const inventoryScanner = window.createInventoryScanner();
         let onConfirmDelete = null;
+        let listingEditSnapshot = null;
 
         function sanitizeHtml(str) {
             if (!str && str !== 0) return '';
@@ -37,12 +38,14 @@ window.addEventListener('unhandledrejection', (event) => {
             document.getElementById('delete-modal-title').textContent = title;
             document.getElementById('delete-modal-message').textContent = msg;
             onConfirmDelete = fn;
+            document.getElementById('delete-modal-confirm-btn').textContent = title.startsWith('Delete') ? 'Delete' : 'Confirm';
             showModal('delete-modal');
         }
 
         document.getElementById('delete-modal-confirm-btn').addEventListener('click', async () => {
             if (!onConfirmDelete) return;
             const btn = document.getElementById('delete-modal-confirm-btn');
+            if (btn.disabled) return;
             btn.disabled = true;
             btn.textContent = '...';
             try {
@@ -99,6 +102,9 @@ window.addEventListener('unhandledrejection', (event) => {
             document.getElementById('page-heading').textContent = titles[tab] || 'Worker Panel';
         }
 
+        let portalSync = null;
+        let orderWrites = 0;
+
         async function init() {
             const { client } = await import('./supaBase.js');
 
@@ -115,7 +121,7 @@ window.addEventListener('unhandledrejection', (event) => {
                     .eq('email', session.user.email)
                     .maybeSingle();
 
-                if (userErr || !user || user.role !== 'worker') {
+                if (userErr || !user || user.role !== 'worker' || user.status !== 'Active' || !user.storefront) {
                     await client.auth.signOut();
                     window.location.replace('./');
                     return;
@@ -136,27 +142,50 @@ window.addEventListener('unhandledrejection', (event) => {
                 `;
                 document.getElementById('modal-storefront-display').value = currentWorker.storefront || '';
 
-                await loadAll();
+                try { await loadAll(); }
+                catch (err) { console.warn('Initial dashboard load failed:', err); }
+                const { startLiveSync } = await import('./live-sync.js');
+                portalSync = startLiveSync({
+                    client, name: 'worker', tables: ['listings', 'orders', 'users', 'storefronts'],
+                    refresh: async () => {
+                        const { data: user, error } = await client.from('users').select('role, storefront, status').eq('email', session.user.email).maybeSingle();
+                        if (error) throw error;
+                        if (!user || user.role !== 'worker' || user.status !== 'Active' || user.storefront !== currentWorker.storefront) {
+                            portalSync.stop();
+                            inventoryScanner.leave();
+                            window.location.replace('./');
+                            return;
+                        }
+                        if (!orderWrites) await loadAll(true);
+                    }
+                });
             } catch (err) {
                 window.location.replace('./');
             }
         }
 
-        async function loadAll() {
+        async function loadAll(silent = false) {
             const { client } = await import('./supaBase.js');
             if (!currentWorker.storefront) return;
 
             const [listRes, ordRes] = await Promise.all([
-                client.from('listings').select('*').eq('storefront', currentWorker.storefront).order('created_at', { ascending: false }),
-                client.from('orders').select('*').eq('storefront', currentWorker.storefront).order('created_at', { ascending: false })
+                client.from('listings').select('*').eq('storefront', currentWorker.storefront).order('created_at', { ascending: false }).order('id', { ascending: true }),
+                client.from('orders').select('*').eq('storefront', currentWorker.storefront).order('created_at', { ascending: false }).order('id', { ascending: true })
             ]);
 
-            state.listings = listRes.data || [];
-            state.orders = ordRes.data || [];
+            const responses = { listings: listRes, orders: ordRes };
+            for (const response of Object.values(responses)) if (response.error) throw response.error;
+            if (silent && orderWrites) return;
+            const changed = {};
+            for (const [key, response] of Object.entries(responses)) {
+                const next = response.data || [];
+                changed[key] = JSON.stringify(state[key]) !== JSON.stringify(next);
+                if (!silent || changed[key]) state[key] = next;
+            }
 
-            renderListings();
-            renderOrders();
-            renderSales();
+            if (!silent || changed.listings) renderListings();
+            if (!silent || changed.orders) renderOrders();
+            if (!silent || changed.listings || changed.orders) renderSales();
         }
 
         // ==========================================
@@ -165,34 +194,11 @@ window.addEventListener('unhandledrejection', (event) => {
 
         function renderSales() {
             const tbody = document.getElementById('sales-storefronts-tbody');
-            let branchRev = 0;
-            let branchUnits = 0;
-
-            state.orders.forEach(o => {
-                if (typeof o.items === 'string') {
-                    const countMatch = o.items.match(/(\d+)\s*x/i);
-                    const count = countMatch ? parseInt(countMatch[1], 10) : 1;
-                    branchUnits += count;
-
-                    const matchedItem = state.listings.find(l => 
-                        (l.sku && o.items.includes(l.sku)) || 
-                        (l.title && o.items.toLowerCase().includes(l.title.toLowerCase()))
-                    );
-
-                    if (matchedItem) {
-                        branchRev += (parseFloat(matchedItem.price) || 0) * count;
-                    }
-                    const cMatch = o.items.match(/\[Coupon:\s*([^\]]+?)\s*\(-?\$?([\d\.]+)\)\]/i);
-                    if (cMatch) {
-                        branchRev = Math.max(0, branchRev - (parseFloat(cMatch[2]) || 0));
-                    }
-                }
-            });
-
-            document.getElementById('stat-sales-rev').textContent = `$${branchRev.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+            const totals = OrderFinance.summarize(state.orders);
+            document.getElementById('stat-sales-rev').textContent = OrderFinance.revenueLabel(totals);
             document.getElementById('stat-sales-orders').textContent = state.orders.length;
             const statUnits = document.getElementById('stat-sales-units');
-            if (statUnits) statUnits.textContent = branchUnits;
+            if (statUnits) statUnits.textContent = OrderFinance.unitsLabel(totals);
 
             if (!state.orders.length) {
                 tbody.innerHTML = '<tr><td colspan="4" class="p-6 text-center text-slate-500 dark:text-slate-400">No sales records available for this storefront.</td></tr>';
@@ -203,8 +209,8 @@ window.addEventListener('unhandledrejection', (event) => {
                 <tr class="hover:bg-slate-50 dark:hover:bg-slate-800/50 transition-colors">
                     <td class="py-3 px-4 font-medium text-slate-900 dark:text-white">${sanitizeHtml(currentWorker.storefront)}</td>
                     <td class="py-3 px-4 text-xs text-slate-600 dark:text-slate-400">${state.orders.length}</td>
-                    <td class="py-3 px-4 text-xs text-slate-600 dark:text-slate-400">${branchUnits}</td>
-                    <td class="py-3 px-4 text-right font-semibold text-slate-900 dark:text-white">$${branchRev.toFixed(2)}</td>
+                    <td class="py-3 px-4 text-xs text-slate-600 dark:text-slate-400">${OrderFinance.unitsLabel(totals)}</td>
+                    <td class="py-3 px-4 text-right font-semibold text-slate-900 dark:text-white">${OrderFinance.revenueLabel(totals)}</td>
                 </tr>
             `;
         }
@@ -262,14 +268,26 @@ window.addEventListener('unhandledrejection', (event) => {
             }).join('');
         }
 
+        function openNewListing() {
+            listingEditSnapshot = null;
+            document.getElementById('listing-form').reset();
+            document.getElementById('modal-storefront-display').value = currentWorker.storefront || '';
+            document.getElementById('modal-item-id').value = '';
+            document.getElementById('modal-title').textContent = 'Add Listing';
+            document.getElementById('listingError').classList.add('hidden');
+            showModal('listing-modal');
+        }
+
         function editListing(id) {
             const item = state.listings.find(x => x.id === id);
             if (!item) return;
+            listingEditSnapshot = { ...item };
+            document.getElementById('listingError').classList.add('hidden');
             document.getElementById('modal-title').textContent = 'Edit Listing';
             document.getElementById('modal-item-id').value = item.id;
             document.getElementById('modal-title-input').value = item.title || '';
             document.getElementById('modal-sku').value = item.sku || '';
-            document.getElementById('modal-price').value = item.price || '';
+            document.getElementById('modal-price').value = item.price ?? '';
             document.getElementById('modal-stock').value = item.stock || 0;
             document.getElementById('modal-image').value = item.image_url || '';
             showModal('listing-modal');
@@ -278,8 +296,9 @@ window.addEventListener('unhandledrejection', (event) => {
         function removeListing(id) {
             askDelete('Delete Listing', `Delete this listing? It won't come back.`, async () => {
                 const { client } = await import('./supaBase.js');
-                const { error } = await client.from('listings').delete().eq('id', id).eq('storefront', currentWorker.storefront);
+                const { data, error } = await client.from('listings').delete().eq('id', id).eq('storefront', currentWorker.storefront).select('id').maybeSingle();
                 if (error) throw error;
+                if (!data) throw new Error('Record is no longer available or you do not have permission.');
                 state.listings = state.listings.filter(x => x.id !== id);
                 renderListings();
             });
@@ -289,6 +308,7 @@ window.addEventListener('unhandledrejection', (event) => {
             e.preventDefault();
             const { client } = await import('./supaBase.js');
             const btn = document.getElementById('modal-submit-btn');
+            if (btn.disabled) return;
             const err = document.getElementById('listingError');
             btn.disabled = true;
 
@@ -303,18 +323,39 @@ window.addEventListener('unhandledrejection', (event) => {
             };
 
             try {
-                const query = id 
-                    ? client.from('listings').update(payload).eq('id', id).eq('storefront', currentWorker.storefront) 
-                    : client.from('listings').insert([payload]);
-                const { error } = await query;
-                if (error) throw error;
+                if (!payload.title || !payload.sku || !payload.storefront || !Number.isFinite(payload.price) || payload.price < 0 || !Number.isInteger(payload.stock) || payload.stock < 0) {
+                    throw new Error('Enter a valid title, SKU, storefront, nonnegative price and whole stock quantity.');
+                }
+                if (id) {
+                    const original = listingEditSnapshot;
+                    if (!original || original.id !== id) throw new Error('Reopen the listing before saving.');
+                    const changes = {};
+                    for (const [key, value] of Object.entries(payload)) {
+                        const old = ['price', 'stock'].includes(key) ? Number(original[key]) : (original[key] ?? null);
+                        if (old !== value) changes[key] = value;
+                    }
+                    if (Object.keys(changes).length) {
+                        let query = client.from('listings').update(changes).eq('id', id).eq('storefront', currentWorker.storefront);
+                        // Only compare fields that this user is actually changing.
+                        for (const key of Object.keys(changes)) {
+                            query = original[key] == null ? query.is(key, null) : query.eq(key, original[key]);
+                        }
+                        const { data, error } = await query.select('id').maybeSingle();
+                        if (error) throw error;
+                        if (!data) throw new Error('This listing changed while you were editing. Close and reopen it to review the latest values.');
+                    }
+                } else {
+                    const { data, error } = await client.from('listings').insert([payload]).select('id').single();
+                    if (error) throw error;
+                    if (!data) throw new Error('Listing was not created.');
+                }
 
                 hideModal('listing-modal');
                 document.getElementById('listing-form').reset();
                 document.getElementById('modal-item-id').value = '';
 
                 const { data: refreshed } = await client.from('listings').select('*').eq('storefront', currentWorker.storefront).order('created_at', { ascending: false });
-                state.listings = refreshed || [];
+                if (refreshed) state.listings = refreshed;
                 renderListings();
             } catch (e) {
                 err.textContent = e.code === '23505' ? 'That SKU already exists in the system.' : e.message;
@@ -385,36 +426,24 @@ window.addEventListener('unhandledrejection', (event) => {
             const { client } = await import('./supaBase.js');
             const order = state.orders.find(o => o.id === orderId);
             if (!order) return;
-
-            // Map UI status to database schema value if needed
             const dbStatus = newStatus === 'Shipped' ? 'Ready for Driver' : newStatus;
-
+            orderWrites++;
             try {
-                const { error } = await client
-                    .from('orders')
-                    .update({ status: dbStatus })
-                    .eq('id', orderId);
-
-                if (error) {
-                    // If check constraint rejects a status like 'Delivered', fallback to 'Out for Delivery' or inform user
-                    if (error.code === '23514' && newStatus === 'Delivered') {
-                        const { error: fallbackErr } = await client
-                            .from('orders')
-                            .update({ status: 'Out for Delivery' })
-                            .eq('id', orderId);
-                        if (fallbackErr) throw fallbackErr;
-                    } else {
-                        throw error;
-                    }
-                }
-
-                order.status = (newStatus === 'Shipped') ? 'Ready for Driver' : newStatus;
+                const { data, error } = await client.from('orders')
+                    .update({ status: dbStatus }).eq('id', orderId)
+                    .select('id, status').single();
+                if (error) throw error;
+                const current = state.orders.find(o => o.id === orderId);
+                if (current) current.status = data.status;
                 renderOrders();
                 renderSales();
             } catch (err) {
                 console.error('Failed to update order status:', err);
                 showToast('Could not update order status: ' + (err.message || 'Unknown error'), 'error');
                 renderOrders();
+            } finally {
+                orderWrites--;
+                if (portalSync) portalSync.refresh();
             }
         }
         window.updateOrderStatus = updateOrderStatus;
@@ -442,76 +471,29 @@ window.addEventListener('unhandledrejection', (event) => {
                      'bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-400 border-amber-200 dark:border-amber-800');
             }
 
+            const finance = OrderFinance.read(order);
             const tbody = document.getElementById('receipt-items-tbody');
-            let subtotal = 0;
-            let itemRows = '';
-            let discount = 0;
-            let couponCode = '';
-
-            const rawItemsStr = (order.items && typeof order.items === 'string') ? order.items : '';
-            const couponMatch = rawItemsStr.match(/\[Coupon:\s*([^\]]+?)\s*\(-?\$?([\d\.]+)\)\]/i);
-            if (couponMatch) {
-                couponCode = couponMatch[1].trim();
-                discount = parseFloat(couponMatch[2]) || 0;
-            }
-
-            const cleanItemsStr = rawItemsStr.replace(/\s*\[Coupon:[^\]]+\]/gi, '').trim();
-
-            if (cleanItemsStr) {
-                const itemsArr = cleanItemsStr.split(/,\s*(?=\d+\s*x)/i);
-
-                itemsArr.forEach(rawItem => {
-                    const countMatch = rawItem.match(/^(\d+)\s*x\s*(.*)$/i);
-                    const qty = countMatch ? parseInt(countMatch[1], 10) : 1;
-                    const rawTitle = countMatch ? countMatch[2].trim() : rawItem.trim();
-                    const titleStr = rawTitle.replace(/\s*\[Coupon:[^\]]+\]/gi, '').trim();
-
-                    const matchedListing = state.listings.find(l => 
-                        (l.sku && titleStr.toLowerCase().includes(l.sku.toLowerCase())) || 
-                        (l.title && titleStr.toLowerCase().includes(l.title.toLowerCase()))
-                    );
-
-                    const unitPrice = matchedListing ? parseFloat(matchedListing.price) : 24.99;
-                    const lineTotal = unitPrice * qty;
-                    subtotal += lineTotal;
-
-                    itemRows += `
-                        <tr class="hover:bg-slate-50/50 dark:hover:bg-slate-800/40">
-                            <td class="py-2.5 px-3 text-slate-800 dark:text-slate-200 font-sans font-medium">${sanitizeHtml(titleStr)}</td>
-                            <td class="py-2.5 px-3 text-center text-slate-600 dark:text-slate-400">${qty}</td>
-                            <td class="py-2.5 px-3 text-right text-slate-600 dark:text-slate-400">${unitPrice.toFixed(2)}</td>
-                            <td class="py-2.5 px-3 text-right font-semibold text-slate-900 dark:text-white">${lineTotal.toFixed(2)}</td>
-                        </tr>
-                    `;
-                });
-            }
-
-            if (!itemRows) {
-                itemRows = `<tr><td colspan="4" class="p-3 text-center text-slate-400 dark:text-slate-500">No item details recorded.</td></tr>`;
-            }
-            tbody.innerHTML = itemRows;
-
-            const netSubtotal = Math.max(0, subtotal - discount);
-            const tax = netSubtotal * 0.0825;
-            const total = netSubtotal + tax;
-
+            tbody.innerHTML = finance.items.map(item => {
+                // A one-line order can derive its historical line price from the stored subtotal.
+                // Multi-line legacy orders have no stored item prices; do not guess them.
+                const line = finance.items.length === 1 && item.quantity > 0 ? finance.subtotal : null;
+                const unit = line === null ? null : line / item.quantity;
+                return `<tr class="hover:bg-slate-50/50 dark:hover:bg-slate-800/30">
+                    <td class="py-2.5 px-3 text-slate-800 dark:text-slate-200 font-medium">${sanitizeHtml(item.title)}</td>
+                    <td class="py-2.5 px-3 text-center">${item.quantity ?? '—'}</td>
+                    <td class="py-2.5 px-3 text-right">${OrderFinance.money(unit)}</td>
+                    <td class="py-2.5 px-3 text-right font-semibold">${OrderFinance.money(line)}</td>
+                </tr>`;
+            }).join('') || '<tr><td colspan="4" class="p-3 text-center">No item details recorded.</td></tr>';
             const discountRow = document.getElementById('receipt-discount-row');
-            const discountLabel = document.getElementById('receipt-discount-label');
-            const discountEl = document.getElementById('receipt-discount');
-
             if (discountRow) {
-                if (discount > 0) {
-                    discountRow.classList.remove('hidden');
-                    if (discountLabel) discountLabel.textContent = `Discount (${sanitizeHtml(couponCode)})`;
-                    if (discountEl) discountEl.textContent = `-${discount.toFixed(2)}`;
-                } else {
-                    discountRow.classList.add('hidden');
-                }
+                discountRow.classList.toggle('hidden', finance.discount === 0);
+                document.getElementById('receipt-discount-label').textContent = finance.coupon ? `Discount (${finance.coupon})` : 'Discount';
+                document.getElementById('receipt-discount').textContent = finance.discount === null ? 'Unavailable' : '-' + OrderFinance.money(finance.discount);
             }
-
-            document.getElementById('receipt-subtotal').textContent = `${subtotal.toFixed(2)}`;
-            document.getElementById('receipt-tax').textContent = `${tax.toFixed(2)}`;
-            document.getElementById('receipt-total').textContent = `${total.toFixed(2)}`;
+            document.getElementById('receipt-subtotal').textContent = OrderFinance.money(finance.subtotal);
+            document.getElementById('receipt-tax').textContent = OrderFinance.money(finance.tax);
+            document.getElementById('receipt-total').textContent = OrderFinance.money(finance.total);
 
             showModal('receipt-modal');
         }
